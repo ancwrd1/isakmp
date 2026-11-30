@@ -18,7 +18,7 @@ A Rust library to establish security association with the IPsec gateway. This is
 
 ## Roadmap
 
-[ ] Publish a usable crate on crates.io
+- [ ] Publish a usable crate on crates.io
 
 ## License
 
