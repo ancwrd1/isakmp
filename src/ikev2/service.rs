@@ -100,6 +100,7 @@ pub struct Ikev2Service {
     auth: Option<AuthContext>,
     machine_auth_notify: Option<NotifyType>,
     ccc_auth_notify: Vec<NotifyType>,
+    local_address: Option<Ipv4Addr>,
 }
 
 impl Ikev2Service {
@@ -115,6 +116,7 @@ impl Ikev2Service {
             auth: None,
             machine_auth_notify: Some(NotifyType::CpRaUsingMachineAuth),
             ccc_auth_notify: vec![NotifyType::CccAuth],
+            local_address: None,
         })
     }
 
@@ -215,6 +217,8 @@ impl Ikev2Service {
 
     pub async fn do_sa_init(&mut self, local: SocketAddrV4, gateway: SocketAddrV4) -> anyhow::Result<SaInitResult> {
         debug!("Begin IKE_SA_INIT");
+
+        self.local_address = Some(*local.ip());
 
         let mut cookie: Option<Bytes> = None;
         let mut attempt = 0;
@@ -509,11 +513,18 @@ impl Ikev2Service {
 
         let client_auth = self.client_auth();
 
-        // RFC 7296 §3.5: KEY_ID data is opaque, and Check Point puts a
-        // NUL-terminated user name in it.
-        let user_id = IdentificationPayload {
-            id_type: IdentificationType::KeyId,
-            data: Bytes::from(format!("{}\0", request.username)),
+        // RFC 7296 §3.5: KEY_ID data is opaque, and Check Point puts a NUL-terminated user name in it.
+        // Without a user name, as in identity provider login, the Check Point client identifies itself
+        // by its address instead: an empty KEY_ID fails the login once the browser step is done.
+        let user_id = match self.local_address {
+            Some(address) if request.username.is_empty() => IdentificationPayload {
+                id_type: IdentificationType::Ipv4Address,
+                data: Bytes::copy_from_slice(&address.octets()),
+            },
+            _ => IdentificationPayload {
+                id_type: IdentificationType::KeyId,
+                data: Bytes::from(format!("{}\0", request.username)),
+            },
         };
 
         let id_i = match &client_auth {
@@ -2473,6 +2484,42 @@ mod tests {
 
         // and our own exchange carried on undisturbed
         assert_eq!(service.message_id(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_ike_auth_identifies_by_address_without_a_user_name() {
+        let (mut service, script) = authenticated_service().await;
+
+        script.push(ike_auth_response(
+            &service,
+            1,
+            vec![
+                Payload::IdentificationResponder(responder_id()),
+                Payload::Authentication(responder_auth(&service.session)),
+                eap(
+                    EapCode::Request,
+                    Some(EapType::GenericTokenCard),
+                    b"https://idp.example.com/login",
+                ),
+            ],
+        ));
+
+        service
+            .do_auth(Ikev2AuthRequest {
+                username: String::new(),
+                ..auth_request()
+            })
+            .await
+            .unwrap();
+
+        let requests = script.requests();
+        let Some(Payload::IdentificationInitiator(id_i)) =
+            sent_payload(&requests[1], PayloadType::IdentificationInitiator)
+        else {
+            panic!("no IDi")
+        };
+        assert_eq!(id_i.id_type, IdentificationType::Ipv4Address);
+        assert_eq!(id_i.data, Bytes::copy_from_slice(&LOCAL.ip().octets()));
     }
 
     #[tokio::test]
