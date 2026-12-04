@@ -40,7 +40,7 @@ use crate::{
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 
-const MAX_SA_INIT_ATTEMPTS: usize = 3;
+const MAX_SA_INIT_ATTEMPTS: usize = 6;
 
 // RFC 7296 §2.10 wants at least 16 octets, and no less than half the PRF's key size.
 const CHILD_SA_NONCE_SIZE: usize = 32;
@@ -217,7 +217,6 @@ impl Ikev2Service {
         debug!("Begin IKE_SA_INIT");
 
         let mut cookie: Option<Bytes> = None;
-        let mut group_retried = false;
         let mut attempt = 0;
 
         let response = loop {
@@ -240,7 +239,7 @@ impl Ikev2Service {
             }
 
             match response.error_notify() {
-                Some(NotifyType::InvalidKePayload) if !group_retried => {
+                Some(NotifyType::InvalidKePayload) => {
                     let group = response
                         .notifies()
                         .find(|n| n.notify_type == NotifyType::InvalidKePayload)
@@ -248,9 +247,20 @@ impl Ikev2Service {
                         .map(|n| u16::from_be_bytes([n.data[0], n.data[1]]))
                         .context("INVALID_KE_PAYLOAD without a group")?;
 
+                    let group_type = GroupType::from_group_id(group)?;
+                    anyhow::ensure!(
+                        group_type != self.session.dh_group(),
+                        "IKE_SA_INIT rejected: responder wants D-H group {group}, which it was just offered"
+                    );
+
                     debug!("Responder wants D-H group {group}, retrying IKE_SA_INIT");
-                    group_retried = true;
-                    self.session.set_dh_group(GroupType::from_group_id(group)?)?;
+                    self.session.set_dh_group(group_type)?;
+
+                    // A clustered or load-balanced gateway can answer the retry from state it kept for the
+                    // rejected request and flip back to the group it just refused; a fresh SPI starts clean.
+                    // The cookie was bound to the old SPI, so it goes too.
+                    self.session.renew_initiator_spi();
+                    cookie = None;
                     continue;
                 }
                 Some(notify) => anyhow::bail!("IKE_SA_INIT rejected: {:?}", notify),
@@ -1702,8 +1712,70 @@ mod tests {
         assert_eq!(ke(&requests[0]), (DhGroup::Modp1024, 128));
         assert_eq!(ke(&requests[1]), (DhGroup::Modp2048, 256));
 
-        // the SA identity survives the retry (RFC 7296 §2.7)
-        assert_eq!(requests[0].initiator_spi, requests[1].initiator_spi);
+        assert_ne!(requests[0].initiator_spi, requests[1].initiator_spi);
+    }
+
+    fn invalid_ke(spi: u64, group: u16) -> Ikev2Message {
+        response(
+            spi,
+            vec![Payload::Notify(NotifyPayload::new(
+                NotifyType::InvalidKePayload,
+                Bytes::copy_from_slice(&group.to_be_bytes()),
+            ))],
+        )
+    }
+
+    #[tokio::test]
+    async fn test_sa_init_follows_a_responder_that_changes_its_mind() {
+        let (mut service, script) = new_service(|spi| {
+            vec![
+                invalid_ke(spi, 21),
+                invalid_ke(spi, 2),
+                sa_init_response(spi, DhGroup::Modp1024, false),
+            ]
+        });
+
+        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+
+        assert!(service.session.is_keyed());
+        assert_eq!(service.session.dh_group(), GroupType::Oakley2);
+
+        let requests = script.requests();
+        let groups = requests
+            .iter()
+            .map(|request| match sent_payload(request, PayloadType::KeyExchange) {
+                Some(Payload::KeyExchange(ke)) => ke.dh_group,
+                _ => panic!("no KE payload"),
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(groups, [DhGroup::Modp1024, DhGroup::Ecp521, DhGroup::Modp1024]);
+        assert_ne!(requests[0].initiator_spi, requests[1].initiator_spi);
+        assert_ne!(requests[1].initiator_spi, requests[2].initiator_spi);
+    }
+
+    #[tokio::test]
+    async fn test_sa_init_rejects_a_responder_that_wants_the_offered_group() {
+        let (mut service, script) = new_service(|spi| vec![invalid_ke(spi, 2)]);
+
+        let err = service.do_sa_init(LOCAL, GATEWAY).await.unwrap_err().to_string();
+
+        assert!(err.contains("D-H group 2"), "{err}");
+        assert_eq!(script.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_sa_init_gives_up_on_a_responder_that_never_settles() {
+        let (mut service, script) = new_service(|spi| {
+            (0..MAX_SA_INIT_ATTEMPTS)
+                .map(|i| invalid_ke(spi, if i % 2 == 0 { 21 } else { 2 }))
+                .collect()
+        });
+
+        let err = service.do_sa_init(LOCAL, GATEWAY).await.unwrap_err().to_string();
+
+        assert!(err.contains("did not settle"), "{err}");
+        assert_eq!(script.requests().len(), MAX_SA_INIT_ATTEMPTS);
     }
 
     #[tokio::test]

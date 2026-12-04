@@ -94,6 +94,16 @@ impl Ikev2Session {
         self.inner().set_dh_group(group)
     }
 
+    pub fn renew_initiator_spi(&self) {
+        let mut inner = self.inner();
+        if inner.session_type == SessionType::Initiator {
+            inner.initiator = Arc::new(EndpointData {
+                spi: random(),
+                ..(*inner.initiator).clone()
+            });
+        }
+    }
+
     pub fn init_from_sa(&self, proposal: Ikev2SaProposal) -> anyhow::Result<()> {
         self.inner().init_from_sa(proposal)
     }
