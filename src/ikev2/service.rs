@@ -101,6 +101,7 @@ pub struct Ikev2Service {
     machine_auth_notify: Option<NotifyType>,
     ccc_auth_notify: Vec<NotifyType>,
     local_address: Option<Ipv4Addr>,
+    fragmentation: bool,
 }
 
 impl Ikev2Service {
@@ -117,6 +118,7 @@ impl Ikev2Service {
             machine_auth_notify: Some(NotifyType::CpRaUsingMachineAuth),
             ccc_auth_notify: vec![NotifyType::CccAuth],
             local_address: None,
+            fragmentation: true,
         })
     }
 
@@ -130,6 +132,12 @@ impl Ikev2Service {
 
     pub fn set_ccc_auth_notify(&mut self, types: impl IntoIterator<Item = NotifyType>) {
         self.ccc_auth_notify = types.into_iter().collect();
+    }
+
+    /// Whether IKE_SA_INIT offers IKE fragmentation (RFC 7383). On by default; it is used only if the
+    /// gateway accepts the offer, and only over UDP.
+    pub fn set_fragmentation(&mut self, fragmentation: bool) {
+        self.fragmentation = fragmentation;
     }
 
     fn client_auth(&self) -> ClientAuth {
@@ -197,8 +205,17 @@ impl Ikev2Service {
                 NotifyType::NatDetectionDestinationIp,
                 nat_detection_hash(initiator_spi, 0, gateway),
             )),
-            Payload::VendorId(BasicPayload::new(Bytes::from_static(VID_CHECKPOINT))),
         ]);
+
+        // RFC 7383 §2.3: the offer is an empty notify, which a supporting responder echoes
+        if self.fragmentation {
+            payloads.push(Payload::Notify(NotifyPayload::new(
+                NotifyType::Ikev2FragmentationSupported,
+                Bytes::default(),
+            )));
+        }
+
+        payloads.push(Payload::VendorId(BasicPayload::new(Bytes::from_static(VID_CHECKPOINT))));
 
         if let Some(notify_type) = self.machine_auth_notify {
             payloads.push(Payload::Notify(NotifyPayload::new(notify_type, Bytes::default())));
@@ -278,6 +295,14 @@ impl Ikev2Service {
         self.session.init_from_ke(public_key, nonce)?;
 
         self.message_id = 1;
+
+        let fragmentation = response.find_notify(NotifyType::Ikev2FragmentationSupported).is_some();
+        if fragmentation {
+            debug!("Gateway supports IKEv2 fragmentation");
+        } else {
+            debug!("Gateway does not support IKEv2 fragmentation");
+        }
+        self.session.set_fragmentation(self.fragmentation && fragmentation);
 
         trace!(
             "SPI_i: {:016x}, SPI_r: {:016x}",
@@ -1812,6 +1837,41 @@ mod tests {
 
         let result = service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
         assert!(!result.remote_nat);
+    }
+
+    #[tokio::test]
+    async fn test_sa_init_negotiates_fragmentation() {
+        let offered = |request: &Ikev2Message| {
+            request
+                .find_notify(NotifyType::Ikev2FragmentationSupported)
+                .is_some_and(|n| n.data.is_empty())
+        };
+
+        // offered, but a gateway that does not echo it leaves fragmentation off
+        let (mut service, script) = new_service(|spi| vec![sa_init_response(spi, DhGroup::Modp1024, false)]);
+        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        assert!(offered(&script.requests()[0]));
+        assert!(!service.session.fragmentation());
+
+        let echoing = |spi| {
+            let mut scripted = sa_init_response(spi, DhGroup::Modp1024, false);
+            scripted.payloads.push(Payload::Notify(NotifyPayload::new(
+                NotifyType::Ikev2FragmentationSupported,
+                Bytes::default(),
+            )));
+            vec![scripted]
+        };
+
+        let (mut service, _script) = new_service(echoing);
+        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        assert!(service.session.fragmentation());
+
+        // switched off, it is neither offered nor taken up
+        let (mut service, script) = new_service(echoing);
+        service.set_fragmentation(false);
+        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        assert!(!offered(&script.requests()[0]));
+        assert!(!service.session.fragmentation());
     }
 
     #[tokio::test]

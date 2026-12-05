@@ -150,6 +150,16 @@ impl Ikev2Session {
         self.inner().sa_init_response.clone()
     }
 
+    /// Whether IKE fragmentation (RFC 7383) was negotiated in IKE_SA_INIT, which lets the codec split
+    /// a large protected message into SKF payloads when it goes over UDP.
+    pub fn fragmentation(&self) -> bool {
+        self.inner().fragmentation
+    }
+
+    pub fn set_fragmentation(&self, fragmentation: bool) {
+        self.inner().fragmentation = fragmentation;
+    }
+
     /// Whether the EAP-keyed AUTH payload runs the `"Key Pad for IKEv2"` step.
     /// Defaults to `true`, which is what strongSwan does — and a mismatch shows up as AUTHENTICATION_FAILED
     pub fn set_auth_key_pad(&self, key_pad: bool) {
@@ -290,6 +300,7 @@ struct Ikev2SessionImpl {
     sa_init_request: Bytes,
     sa_init_response: Bytes,
     auth_key_pad: bool,
+    fragmentation: bool,
     signature_digest: DigestType,
     esp_in: Arc<EspCryptMaterial>,
     esp_out: Arc<EspCryptMaterial>,
@@ -338,6 +349,7 @@ impl Ikev2SessionImpl {
             sa_init_request: Bytes::default(),
             sa_init_response: Bytes::default(),
             auth_key_pad: true,
+            fragmentation: false,
             signature_digest: DEFAULT_SIGNATURE_DIGEST,
             esp_in: Arc::default(),
             esp_out: Arc::default(),

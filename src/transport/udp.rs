@@ -17,6 +17,10 @@ use crate::{
 
 const NATT_PORT: u16 = 4500;
 
+// RFC 7383 §2.5.1: with no knowledge of the path MTU, IKE fragments over IPv4 should fit in 576-byte IP
+// datagrams, which leaves this much after the IPv4 and UDP headers.
+const MAX_IKE_DATAGRAM: usize = 576 - 20 - 8;
+
 /// Returns the IKE message carried by a datagram received with `marker_len` bytes of Non-ESP Marker
 /// (RFC 3948 §2.2), or `None` for anything else sharing the port: a datagram too short for the
 /// marker, such as the one-byte NAT-keepalive (RFC 3948 §2.3), or an ESP packet, whose SPI in place
@@ -70,23 +74,28 @@ impl<M> UdpTransport<M> {
 #[async_trait]
 impl<M: TransportMessage> IsakmpTransport<M> for UdpTransport<M> {
     async fn send(&mut self, message: &M) -> anyhow::Result<()> {
-        let data = self.codec.encode(message)?;
-        debug!(
-            "Sending ISAKMP message, len: {}, to: {}",
-            data.len(),
-            self.socket.peer_addr()?
-        );
+        let datagrams = self
+            .codec
+            .encode_datagrams(message, MAX_IKE_DATAGRAM - self.message_offset)?;
 
         trace!("Sending ISAKMP message: {:#?}", message);
-        trace!("Sending raw bytes: {}", hex::encode(&data));
 
-        if self.message_offset > 0 {
-            let mut send_buffer = Vec::with_capacity(self.message_offset + data.len());
-            send_buffer.extend(iter::repeat_n(0, self.message_offset));
-            send_buffer.extend(&data);
-            self.socket.send(&send_buffer).await?;
-        } else {
-            self.socket.send(&data).await?;
+        for data in datagrams {
+            debug!(
+                "Sending ISAKMP message, len: {}, to: {}",
+                data.len(),
+                self.socket.peer_addr()?
+            );
+            trace!("Sending raw bytes: {}", hex::encode(&data));
+
+            if self.message_offset > 0 {
+                let mut send_buffer = Vec::with_capacity(self.message_offset + data.len());
+                send_buffer.extend(iter::repeat_n(0, self.message_offset));
+                send_buffer.extend(&data);
+                self.socket.send(&send_buffer).await?;
+            } else {
+                self.socket.send(&data).await?;
+            }
         }
 
         Ok(())
