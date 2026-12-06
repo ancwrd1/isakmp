@@ -37,6 +37,21 @@ use crate::{
     transport::IsakmpTransport,
 };
 
+/// The peer answered one of our requests with an error notify.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExchangeRejected {
+    pub exchange_type: ExchangeType,
+    pub notify_type: NotifyType,
+}
+
+impl std::fmt::Display for ExchangeRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?} rejected: {:?}", self.exchange_type, self.notify_type)
+    }
+}
+
+impl std::error::Error for ExchangeRejected {}
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -914,11 +929,17 @@ impl Ikev2Service {
             break response;
         };
 
-        if let Some(notify) = response.error_notify() {
-            anyhow::bail!("{:?} rejected: {:?}", exchange_type, notify);
-        }
-
+        // a rejection is still the response, so the Message ID is spent: reusing it
+        // would only fetch the peer's cached answer to the rejected request
         self.message_id += 1;
+
+        if let Some(notify_type) = response.error_notify() {
+            return Err(ExchangeRejected {
+                exchange_type,
+                notify_type,
+            }
+            .into());
+        }
 
         Ok(response)
     }
@@ -928,7 +949,18 @@ impl Ikev2Service {
 
         let replacing = self.session.esp_in().spi;
 
-        self.establish_child_sa(Some(replacing)).await
+        match self.establish_child_sa(Some(replacing)).await {
+            Err(e)
+                if e.downcast_ref::<ExchangeRejected>()
+                    .is_some_and(|r| r.notify_type == NotifyType::ChildSaNotFound) =>
+            {
+                // The peer dropped the SA while nobody was answering, e.g. across a
+                // suspend; the IKE SA it just answered on can still carry a new one.
+                warn!("Peer no longer has child SA {:08x}, creating a new one", replacing);
+                self.establish_child_sa(None).await
+            }
+            other => other,
+        }
     }
 
     pub async fn create_child_sa(&mut self) -> anyhow::Result<()> {
@@ -3078,6 +3110,53 @@ mod tests {
         };
         assert_eq!(delete.protocol_id, ProtocolId::Esp);
         assert_eq!(delete.spis, vec![Bytes::copy_from_slice(&before.0.spi.to_be_bytes())]);
+    }
+
+    /// A gateway that dropped the child SA while we were asleep answers the rekey
+    /// with CHILD_SA_NOT_FOUND; a fresh child SA on the next Message ID replaces it.
+    #[tokio::test]
+    async fn test_rekey_of_a_forgotten_child_sa_creates_a_new_one() {
+        let (mut service, script) = service_with_child_sa().await;
+
+        let before = service.session.esp_in();
+
+        script.push(child_sa_response(
+            &service,
+            ExchangeType::CreateChildSa,
+            4,
+            vec![Payload::Notify(NotifyPayload {
+                protocol_id: ProtocolId::None,
+                spi: Bytes::new(),
+                notify_type: NotifyType::ChildSaNotFound,
+                data: Bytes::new(),
+            })],
+        ));
+
+        let peer_spi: u32 = 0x1234_5678;
+        let mut payloads = vec![
+            esp_proposal(peer_spi),
+            Payload::Nonce(BasicPayload::new(Bytes::from_static(&[0x5a; 32]))),
+        ];
+        payloads.extend(selectors());
+        script.push(child_sa_response(&service, ExchangeType::CreateChildSa, 5, payloads));
+
+        service.rekey_child_sa().await.unwrap();
+
+        assert_ne!(service.session.esp_in().spi, before.spi);
+        assert_eq!(service.session.esp_out().spi, peer_spi);
+
+        let requests = script.requests();
+        let [.., rekey, create] = requests.as_slice() else {
+            panic!("expected two requests")
+        };
+        assert_eq!(rekey.message_id, 4);
+        assert!(rekey.find_notify(NotifyType::RekeySa).is_some());
+        assert_eq!(create.exchange_type, ExchangeType::CreateChildSa);
+        assert_eq!(create.message_id, 5);
+        assert!(
+            create.find_notify(NotifyType::RekeySa).is_none(),
+            "nothing left to replace"
+        );
     }
 
     /// The gateway rekeys on its own schedule, and an unanswered request ends
