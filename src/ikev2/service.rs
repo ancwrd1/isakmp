@@ -526,6 +526,13 @@ pub struct AuthResult {
     pub auth_log: Option<Bytes>,
 }
 
+/// The traffic selectors the peer narrowed a CREATE_CHILD_SA to; empty when it sent none.
+#[derive(Debug, Clone, Default)]
+pub struct ChildSaResult {
+    pub ts_i: Vec<TrafficSelector>,
+    pub ts_r: Vec<TrafficSelector>,
+}
+
 struct AuthContext {
     id_i: IdentificationPayload,
     id_r: IdentificationPayload,
@@ -854,24 +861,11 @@ impl Ikev2Service {
             None => debug!("Gateway stated no office mode address expiry"),
         }
 
-        let selectors = |payload: &Payload| match payload {
-            Payload::TrafficSelectorInitiator(ts) | Payload::TrafficSelectorResponder(ts) => ts.selectors.clone(),
-            _ => Vec::new(),
-        };
-
         let result = AuthResult {
             office_mode,
-            ts_i: response
-                .payloads
-                .iter()
-                .find(|p| matches!(p, Payload::TrafficSelectorInitiator(_)))
-                .map(selectors)
+            ts_i: Self::traffic_selectors_of(&response, true)
                 .context("No TSi payload in the final IKE_AUTH response")?,
-            ts_r: response
-                .payloads
-                .iter()
-                .find(|p| matches!(p, Payload::TrafficSelectorResponder(_)))
-                .map(selectors)
+            ts_r: Self::traffic_selectors_of(&response, false)
                 .context("No TSr payload in the final IKE_AUTH response")?,
             notifies: response.notifies().cloned().collect(),
             address_expiry,
@@ -944,7 +938,7 @@ impl Ikev2Service {
         Ok(response)
     }
 
-    pub async fn rekey_child_sa(&mut self) -> anyhow::Result<()> {
+    pub async fn rekey_child_sa(&mut self) -> anyhow::Result<ChildSaResult> {
         debug!("Rekeying the child SA");
 
         let replacing = self.session.esp_in().spi;
@@ -963,13 +957,13 @@ impl Ikev2Service {
         }
     }
 
-    pub async fn create_child_sa(&mut self) -> anyhow::Result<()> {
+    pub async fn create_child_sa(&mut self) -> anyhow::Result<ChildSaResult> {
         debug!("Creating a child SA");
 
         self.establish_child_sa(None).await
     }
 
-    async fn establish_child_sa(&mut self, replacing: Option<u32>) -> anyhow::Result<()> {
+    async fn establish_child_sa(&mut self, replacing: Option<u32>) -> anyhow::Result<ChildSaResult> {
         let spi: u32 = random();
         let nonce = Bytes::copy_from_slice(&random::<[u8; CHILD_SA_NONCE_SIZE]>());
 
@@ -1006,16 +1000,22 @@ impl Ikev2Service {
 
         self.session.rekey_child_sa(proposal, &nonce, &peer_nonce, true)?;
 
+        let result = ChildSaResult {
+            ts_i: Self::traffic_selectors_of(&response, true).unwrap_or_default(),
+            ts_r: Self::traffic_selectors_of(&response, false).unwrap_or_default(),
+        };
+
         debug!(
             "Child SA established, IN SPI {:08x}, OUT SPI {:08x}",
             self.session.esp_in().spi,
             self.session.esp_out().spi
         );
 
-        match replacing {
-            Some(old_spi) => self.delete_child_sa(old_spi).await,
-            None => Ok(()),
+        if let Some(old_spi) = replacing {
+            self.delete_child_sa(old_spi).await?;
         }
+
+        Ok(result)
     }
 
     pub async fn delete_child_sa(&mut self, spi: u32) -> anyhow::Result<()> {
@@ -1195,6 +1195,14 @@ impl Ikev2Service {
         };
 
         self.transport.send(&response).await
+    }
+
+    fn traffic_selectors_of(message: &Ikev2Message, initiator: bool) -> Option<Vec<TrafficSelector>> {
+        message.payloads.iter().find_map(|payload| match payload {
+            Payload::TrafficSelectorInitiator(ts) if initiator => Some(ts.selectors.clone()),
+            Payload::TrafficSelectorResponder(ts) if !initiator => Some(ts.selectors.clone()),
+            _ => None,
+        })
     }
 
     fn nonce_of(message: &Ikev2Message) -> anyhow::Result<Bytes> {
@@ -3157,6 +3165,40 @@ mod tests {
             create.find_notify(NotifyType::RekeySa).is_none(),
             "nothing left to replace"
         );
+    }
+
+    /// The selectors the gateway narrows a new child SA to reach the caller, as
+    /// IKE_AUTH's do: a restored IKE SA has no other way to learn them.
+    #[tokio::test]
+    async fn test_create_child_sa_returns_the_narrowed_selectors() {
+        let (mut service, script) = service_with_child_sa().await;
+
+        let narrowed = TrafficSelector {
+            start_address: Bytes::from_static(&[10, 0, 0, 0]),
+            end_address: Bytes::from_static(&[10, 0, 255, 255]),
+            ..TrafficSelector::any_ipv4()
+        };
+
+        script.push(child_sa_response(
+            &service,
+            ExchangeType::CreateChildSa,
+            4,
+            vec![
+                esp_proposal(0x1234_5678),
+                Payload::Nonce(BasicPayload::new(Bytes::from_static(&[0x5a; 32]))),
+                Payload::TrafficSelectorInitiator(TrafficSelectorPayload {
+                    selectors: vec![TrafficSelector::any_ipv4()],
+                }),
+                Payload::TrafficSelectorResponder(TrafficSelectorPayload {
+                    selectors: vec![narrowed.clone()],
+                }),
+            ],
+        ));
+
+        let result = service.create_child_sa().await.unwrap();
+
+        assert_eq!(result.ts_i, vec![TrafficSelector::any_ipv4()]);
+        assert_eq!(result.ts_r, vec![narrowed]);
     }
 
     /// The gateway rekeys on its own schedule, and an unanswered request ends
