@@ -8,6 +8,14 @@ mod udp;
 pub use tcpt::{TcptDataType, TcptTransport};
 pub use udp::UdpTransport;
 
+/// Interval of the NAT-keepalive on an IKE channel, the 20 seconds suggested by RFC 3948 §4. An idle
+/// channel is otherwise dropped by a NAT or firewall on the path (issue #2).
+const NATT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+
+/// The one-octet NAT-keepalive packet (RFC 3948 §2.3). The gateway discards it, and one echoed back
+/// fails IKE message validation.
+const NATT_KEEPALIVE: &[u8] = &[0xff];
+
 /// A received message that may carry a fatal error notification. Each IKE
 /// version decides which notifies abort the exchange, so the transport calls
 /// through this rather than inspecting payloads itself.

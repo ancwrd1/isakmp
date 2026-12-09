@@ -24,21 +24,12 @@ use tracing::{debug, trace, warn};
 
 use crate::{
     message::IsakmpMessageCodec,
-    transport::{IsakmpTransport, TransportMessage},
+    transport::{IsakmpTransport, NATT_KEEPALIVE, NATT_KEEPALIVE_INTERVAL, TransportMessage},
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Interval of the NAT-keepalive on an IKE channel, the 20 seconds suggested by RFC 3948 §4. An idle
-/// connection is otherwise dropped by a NAT or firewall on the path (issue #2); TCP keepalive probes
-/// did not prevent that.
-const NATT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
-
-/// The one-octet NAT-keepalive packet (RFC 3948 §2.3) that would go to UDP port 4500, carried in a
-/// TCPT frame. The gateway discards it, and one echoed back fails IKE message validation.
-const NATT_KEEPALIVE: &[u8] = &[0xff];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TcptDataType {
@@ -209,8 +200,10 @@ impl Drop for Connection {
     }
 }
 
-/// Sends a keepalive only after `period` without a frame in either direction. An exchange times out well
-/// within the period, so a keepalive never lands between a request and its response.
+/// Sends the NAT-keepalive that would go to UDP port 4500, carried in a TCPT frame: TCP keepalive probes
+/// did not keep the connection open (issue #2). It goes only after `period` without a frame in either
+/// direction. An exchange times out well within the period, so a keepalive never lands between a request
+/// and its response.
 async fn run_keepalive(writer: FramedWriter, last_activity: LastActivity, period: Duration) {
     loop {
         let due = *last_activity.lock().unwrap() + period;

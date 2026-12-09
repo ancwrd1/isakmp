@@ -1,4 +1,8 @@
-use std::{iter, sync::Arc, time::Duration};
+use std::{
+    iter,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -7,12 +11,13 @@ use tokio::{
     net::UdpSocket,
     sync::mpsc::{Receiver, channel},
     task::JoinHandle,
+    time::Instant,
 };
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 use crate::{
     message::IsakmpMessageCodec,
-    transport::{IsakmpTransport, TransportMessage},
+    transport::{IsakmpTransport, NATT_KEEPALIVE, NATT_KEEPALIVE_INTERVAL, TransportMessage},
 };
 
 const NATT_PORT: u16 = 4500;
@@ -30,12 +35,46 @@ fn strip_non_esp_marker(data: &[u8], marker_len: usize) -> Option<&[u8]> {
     marker.iter().all(|b| *b == 0).then_some(message)
 }
 
+/// When a datagram was last sent to the gateway.
+type LastSent = Arc<Mutex<Instant>>;
+
+fn touch(last_sent: &LastSent) {
+    *last_sent.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+}
+
+fn last_sent_at(last_sent: &LastSent) -> Instant {
+    *last_sent.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Sends a NAT-keepalive after `period` without a datagram sent. Unlike over TCPT, received traffic does
+/// not defer it: RFC 3948 §2.3 keys the keepalive to outbound traffic, and many NATs refresh a UDP mapping
+/// only on outbound packets.
+async fn run_keepalive(socket: Arc<UdpSocket>, last_sent: LastSent, period: Duration) {
+    loop {
+        tokio::time::sleep_until(last_sent_at(&last_sent) + period).await;
+        if last_sent_at(&last_sent) + period > Instant::now() {
+            continue;
+        }
+
+        trace!("Sending NAT-T keepalive");
+        // A failed send (e.g. ICMP unreachable reported on the connected socket) may be transient; the
+        // task keeps going, unlike over TCPT where the connection is gone.
+        if let Err(e) = socket.send(NATT_KEEPALIVE).await {
+            warn!("NAT-T keepalive failed: {}", e);
+        }
+        touch(&last_sent);
+    }
+}
+
 pub struct UdpTransport<M> {
     socket: Arc<UdpSocket>,
     codec: Box<dyn IsakmpMessageCodec<M> + Send + Sync>,
     message_offset: usize,
     receiver: Receiver<Bytes>,
     reader: Option<JoinHandle<anyhow::Result<()>>>,
+    last_sent: LastSent,
+    keepalive_interval: Option<Duration>,
+    keepalive: Option<JoinHandle<()>>,
 }
 
 impl<M> UdpTransport<M> {
@@ -67,8 +106,33 @@ impl<M> UdpTransport<M> {
             message_offset,
             receiver: rx,
             reader: Some(reader),
+            last_sent: Arc::new(Mutex::new(Instant::now())),
+            keepalive_interval: None,
+            keepalive: None,
         }
     }
+
+    fn start_keepalive(&mut self) {
+        if let (Some(interval), None) = (self.keepalive_interval, &self.keepalive) {
+            self.keepalive = Some(tokio::spawn(run_keepalive(
+                self.socket.clone(),
+                self.last_sent.clone(),
+                interval,
+            )));
+        }
+    }
+
+    fn stop_keepalive(&mut self) {
+        if let Some(keepalive) = self.keepalive.take() {
+            keepalive.abort();
+        }
+    }
+}
+
+/// The NAT-keepalive belongs to UDP-encapsulated IKE on port 4500 (RFC 3948 §2.3); on port 500 there is
+/// no NAT in the path to keep open, as NAT detection would have moved the exchange to 4500.
+fn keepalive_interval(message_offset: usize) -> Option<Duration> {
+    (message_offset > 0).then_some(NATT_KEEPALIVE_INTERVAL)
 }
 
 #[async_trait]
@@ -79,6 +143,9 @@ impl<M: TransportMessage> IsakmpTransport<M> for UdpTransport<M> {
             .encode_datagrams(message, MAX_IKE_DATAGRAM - self.message_offset)?;
 
         trace!("Sending ISAKMP message: {:#?}", message);
+
+        self.start_keepalive();
+        touch(&self.last_sent);
 
         for data in datagrams {
             debug!(
@@ -122,7 +189,16 @@ impl<M: TransportMessage> IsakmpTransport<M> for UdpTransport<M> {
         Ok(received_message)
     }
 
-    fn disconnect(&mut self) {}
+    fn enable_keepalive(&mut self) {
+        self.keepalive_interval = keepalive_interval(self.message_offset);
+        self.start_keepalive();
+    }
+
+    // The socket is shared with the caller and stays usable; only the keepalive stops, and the next send
+    // restarts it, as a reconnect does over TCPT.
+    fn disconnect(&mut self) {
+        self.stop_keepalive();
+    }
 }
 
 impl<M> Drop for UdpTransport<M> {
@@ -130,12 +206,127 @@ impl<M> Drop for UdpTransport<M> {
         if let Some(reader) = self.reader.take() {
             reader.abort();
         }
+        self.stop_keepalive();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::CheckInformational;
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct TestMessage(Bytes);
+
+    impl CheckInformational for TestMessage {
+        fn check_informational(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct TestCodec;
+
+    impl IsakmpMessageCodec<TestMessage> for TestCodec {
+        fn encode(&mut self, message: &TestMessage) -> anyhow::Result<Bytes> {
+            Ok(message.0.clone())
+        }
+
+        fn decode(&mut self, data: &[u8]) -> anyhow::Result<Option<TestMessage>> {
+            Ok(Some(TestMessage(Bytes::copy_from_slice(data))))
+        }
+    }
+
+    /// A transport on a pair of connected loopback sockets, posing as port 4500 with a short keepalive
+    /// interval; returns the gateway's socket.
+    async fn natt_pair(interval: Duration) -> (UdpTransport<TestMessage>, UdpSocket) {
+        let gateway = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(gateway.local_addr().unwrap()).await.unwrap();
+        gateway.connect(client.local_addr().unwrap()).await.unwrap();
+
+        let mut transport = UdpTransport::new(Arc::new(client), Box::new(TestCodec));
+        transport.message_offset = 4;
+        transport.enable_keepalive();
+        assert_eq!(transport.keepalive_interval, Some(NATT_KEEPALIVE_INTERVAL));
+        transport.keepalive_interval = Some(interval);
+        transport.stop_keepalive();
+        transport.start_keepalive();
+        (transport, gateway)
+    }
+
+    async fn recv(socket: &UdpSocket) -> Vec<u8> {
+        let mut buf = [0u8; 1500];
+        let len = tokio::time::timeout(Duration::from_secs(5), socket.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        buf[..len].to_vec()
+    }
+
+    async fn assert_nothing_received(socket: &UdpSocket, wait: Duration) {
+        let mut buf = [0u8; 1500];
+        assert!(tokio::time::timeout(wait, socket.recv(&mut buf)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_natt_keepalive() {
+        let (mut transport, gateway) = natt_pair(Duration::from_millis(20)).await;
+        for _ in 0..2 {
+            assert_eq!(recv(&gateway).await, NATT_KEEPALIVE);
+        }
+
+        transport.disconnect();
+        assert!(transport.keepalive.is_none());
+        // drop one that was already sent before the task stopped
+        let mut buf = [0u8; 16];
+        while gateway.try_recv(&mut buf).is_ok() {}
+        assert_nothing_received(&gateway, Duration::from_millis(60)).await;
+
+        transport
+            .send(&TestMessage(Bytes::from_static(b"request")))
+            .await
+            .unwrap();
+        assert_eq!(recv(&gateway).await, b"\0\0\0\0request");
+        assert_eq!(recv(&gateway).await, NATT_KEEPALIVE);
+    }
+
+    #[tokio::test]
+    async fn test_keepalive_deferred_by_sending() {
+        let (mut transport, gateway) = natt_pair(Duration::from_millis(300)).await;
+        for _ in 0..5 {
+            transport
+                .send(&TestMessage(Bytes::from_static(b"request")))
+                .await
+                .unwrap();
+            assert_eq!(recv(&gateway).await, b"\0\0\0\0request");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(recv(&gateway).await, NATT_KEEPALIVE);
+    }
+
+    #[tokio::test]
+    async fn test_keepalive_off_until_enabled() {
+        let gateway = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(gateway.local_addr().unwrap()).await.unwrap();
+
+        let mut transport = UdpTransport::<TestMessage>::new(Arc::new(client), Box::new(TestCodec));
+        transport.message_offset = 4;
+        transport
+            .send(&TestMessage(Bytes::from_static(b"request")))
+            .await
+            .unwrap();
+        assert!(transport.keepalive.is_none());
+
+        transport.enable_keepalive();
+        assert!(transport.keepalive.is_some());
+    }
+
+    #[test]
+    fn test_keepalive_only_on_natt_port() {
+        assert_eq!(keepalive_interval(4), Some(NATT_KEEPALIVE_INTERVAL));
+        assert_eq!(keepalive_interval(0), None);
+    }
 
     #[test]
     fn test_strip_non_esp_marker() {
