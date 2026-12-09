@@ -9,7 +9,10 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::{
     net::UdpSocket,
-    sync::mpsc::{Receiver, channel},
+    sync::{
+        Notify,
+        mpsc::{Receiver, channel},
+    },
     task::JoinHandle,
     time::Instant,
 };
@@ -34,6 +37,17 @@ fn strip_non_esp_marker(data: &[u8], marker_len: usize) -> Option<&[u8]> {
     let (marker, message) = data.split_at_checked(marker_len)?;
     marker.iter().all(|b| *b == 0).then_some(message)
 }
+
+/// Whether a datagram that is not an IKE message is ESP sharing the NAT-T port: anything past the
+/// marker length is, since the SPI that takes the marker's place is never zero. On port 500 there is
+/// no marker and so no ESP.
+fn is_esp(data: &[u8], marker_len: usize) -> bool {
+    marker_len > 0 && data.len() > marker_len
+}
+
+/// Receives the ESP datagrams of a socket that IKE shares with the data path (RFC 3948 §2.1), still
+/// carrying their UDP payload as sent.
+pub type EspHandler = Box<dyn FnMut(Bytes) + Send>;
 
 /// When a datagram was last sent to the gateway.
 type LastSent = Arc<Mutex<Instant>>;
@@ -71,6 +85,7 @@ pub struct UdpTransport<M> {
     codec: Box<dyn IsakmpMessageCodec<M> + Send + Sync>,
     message_offset: usize,
     receiver: Receiver<Bytes>,
+    arrivals: Arc<Notify>,
     reader: Option<JoinHandle<anyhow::Result<()>>>,
     last_sent: LastSent,
     keepalive_interval: Option<Duration>,
@@ -79,23 +94,49 @@ pub struct UdpTransport<M> {
 
 impl<M> UdpTransport<M> {
     pub fn new(socket: Arc<UdpSocket>, codec: Box<dyn IsakmpMessageCodec<M> + Send + Sync>) -> Self {
-        let port = socket.peer_addr().map(|a| a.port()).unwrap_or_default();
-        let (tx, rx) = channel(16);
+        Self::with_esp_handler(socket, codec, None)
+    }
 
+    /// A transport on a socket that ESP shares: its datagrams go to `esp`, or are dropped without one,
+    /// as when the kernel decapsulates them before they reach the socket.
+    pub fn with_esp_handler(
+        socket: Arc<UdpSocket>,
+        codec: Box<dyn IsakmpMessageCodec<M> + Send + Sync>,
+        esp: Option<EspHandler>,
+    ) -> Self {
+        let port = socket.peer_addr().map(|a| a.port()).unwrap_or_default();
         let message_offset = if port == NATT_PORT { 4 } else { 0 };
 
+        Self::with_message_offset(socket, codec, message_offset, esp)
+    }
+
+    fn with_message_offset(
+        socket: Arc<UdpSocket>,
+        codec: Box<dyn IsakmpMessageCodec<M> + Send + Sync>,
+        message_offset: usize,
+        mut esp: Option<EspHandler>,
+    ) -> Self {
+        let (tx, rx) = channel(16);
+        let arrivals = Arc::new(Notify::new());
+
         let socket2 = socket.clone();
+        let arrivals2 = arrivals.clone();
 
         let reader = tokio::spawn(async move {
             let mut receive_buffer = vec![0u8; 65536];
 
             while let Ok((len, _)) = socket2.recv_from(&mut receive_buffer).await {
-                let Some(data) = strip_non_esp_marker(&receive_buffer[..len], message_offset) else {
+                let datagram = &receive_buffer[..len];
+
+                if let Some(data) = strip_non_esp_marker(datagram, message_offset) {
+                    debug!("Received ISAKMP message, len: {}", len);
+                    tx.send(Bytes::copy_from_slice(data)).await?;
+                    arrivals2.notify_one();
+                } else if let Some(esp) = esp.as_mut().filter(|_| is_esp(datagram, message_offset)) {
+                    esp(Bytes::copy_from_slice(datagram));
+                } else {
                     debug!("Discarding non-IKE datagram, len: {}", len);
-                    continue;
-                };
-                debug!("Received ISAKMP message, len: {}", len);
-                tx.send(Bytes::copy_from_slice(data)).await?;
+                }
             }
             Ok::<_, anyhow::Error>(())
         });
@@ -105,11 +146,18 @@ impl<M> UdpTransport<M> {
             codec,
             message_offset,
             receiver: rx,
+            arrivals,
             reader: Some(reader),
             last_sent: Arc::new(Mutex::new(Instant::now())),
             keepalive_interval: None,
             keepalive: None,
         }
+    }
+
+    /// Notified each time a message is queued, so that a request the peer opens can be received when it
+    /// arrives; by then a receive may already have taken it.
+    pub fn arrivals(&self) -> Arc<Notify> {
+        self.arrivals.clone()
     }
 
     fn start_keepalive(&mut self) {
@@ -244,8 +292,7 @@ mod tests {
         client.connect(gateway.local_addr().unwrap()).await.unwrap();
         gateway.connect(client.local_addr().unwrap()).await.unwrap();
 
-        let mut transport = UdpTransport::new(Arc::new(client), Box::new(TestCodec));
-        transport.message_offset = 4;
+        let mut transport = UdpTransport::with_message_offset(Arc::new(client), Box::new(TestCodec), 4, None);
         transport.enable_keepalive();
         assert_eq!(transport.keepalive_interval, Some(NATT_KEEPALIVE_INTERVAL));
         transport.keepalive_interval = Some(interval);
@@ -310,8 +357,8 @@ mod tests {
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client.connect(gateway.local_addr().unwrap()).await.unwrap();
 
-        let mut transport = UdpTransport::<TestMessage>::new(Arc::new(client), Box::new(TestCodec));
-        transport.message_offset = 4;
+        let mut transport =
+            UdpTransport::<TestMessage>::with_message_offset(Arc::new(client), Box::new(TestCodec), 4, None);
         transport
             .send(&TestMessage(Bytes::from_static(b"request")))
             .await
@@ -338,5 +385,49 @@ mod tests {
         assert_eq!(strip_non_esp_marker(&[0, 0, 0x10, 0, 1, 2], 4), None);
         // no marker on port 500
         assert_eq!(strip_non_esp_marker(&[1, 2], 0), Some(&[1, 2][..]));
+    }
+
+    #[test]
+    fn test_is_esp() {
+        assert!(is_esp(&[0, 0, 0x10, 0, 1, 2, 3, 4], 4));
+        // NAT-keepalive
+        assert!(!is_esp(&[0xff], 4));
+        // no ESP on port 500
+        assert!(!is_esp(&[0, 0, 0x10, 0, 1, 2, 3, 4], 0));
+    }
+
+    #[tokio::test]
+    async fn test_shared_socket_demux() {
+        let gateway = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(gateway.local_addr().unwrap()).await.unwrap();
+        gateway.connect(client.local_addr().unwrap()).await.unwrap();
+
+        let (esp_tx, mut esp_rx) = channel(16);
+        let handler: EspHandler = Box::new(move |data| {
+            let _ = esp_tx.try_send(data);
+        });
+
+        let mut transport =
+            UdpTransport::<TestMessage>::with_message_offset(Arc::new(client), Box::new(TestCodec), 4, Some(handler));
+        let arrivals = transport.arrivals();
+
+        gateway.send(NATT_KEEPALIVE).await.unwrap();
+        gateway.send(b"\0\0\x10\0esp-data").await.unwrap();
+        gateway.send(b"\0\0\0\0request").await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), arrivals.notified())
+            .await
+            .unwrap();
+
+        let esp = tokio::time::timeout(Duration::from_secs(5), esp_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(esp.as_ref(), b"\0\0\x10\0esp-data");
+
+        let message = transport.receive(Duration::from_secs(5)).await.unwrap();
+        assert_eq!(message, TestMessage(Bytes::from_static(b"request")));
+        assert!(esp_rx.try_recv().is_err());
     }
 }

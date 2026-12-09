@@ -6,7 +6,7 @@ pub mod tcpt;
 mod udp;
 
 pub use tcpt::{TcptDataType, TcptTransport};
-pub use udp::UdpTransport;
+pub use udp::{EspHandler, UdpTransport};
 
 /// Interval of the NAT-keepalive on an IKE channel, the 20 seconds suggested by RFC 3948 §4. An idle
 /// channel is otherwise dropped by a NAT or firewall on the path (issue #2).
