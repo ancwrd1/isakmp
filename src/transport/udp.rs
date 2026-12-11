@@ -90,6 +90,7 @@ pub struct UdpTransport<M> {
     last_sent: LastSent,
     keepalive_interval: Option<Duration>,
     keepalive: Option<JoinHandle<()>>,
+    last_request: Vec<Bytes>,
 }
 
 impl<M> UdpTransport<M> {
@@ -151,6 +152,7 @@ impl<M> UdpTransport<M> {
             last_sent: Arc::new(Mutex::new(Instant::now())),
             keepalive_interval: None,
             keepalive: None,
+            last_request: Vec::new(),
         }
     }
 
@@ -158,6 +160,23 @@ impl<M> UdpTransport<M> {
     /// arrives; by then a receive may already have taken it.
     pub fn arrivals(&self) -> Arc<Notify> {
         self.arrivals.clone()
+    }
+
+    async fn send_datagrams(&mut self, datagrams: &[Bytes]) -> anyhow::Result<()> {
+        self.start_keepalive();
+        touch(&self.last_sent);
+
+        for data in datagrams {
+            debug!(
+                "Sending ISAKMP message, len: {}, to: {}",
+                data.len() - self.message_offset,
+                self.socket.peer_addr()?
+            );
+            trace!("Sending raw bytes: {}", hex::encode(&data[self.message_offset..]));
+            self.socket.send(data).await?;
+        }
+
+        Ok(())
     }
 
     fn start_keepalive(&mut self) {
@@ -183,37 +202,55 @@ fn keepalive_interval(message_offset: usize) -> Option<Duration> {
     (message_offset > 0).then_some(NATT_KEEPALIVE_INTERVAL)
 }
 
-#[async_trait]
-impl<M: TransportMessage> IsakmpTransport<M> for UdpTransport<M> {
-    async fn send(&mut self, message: &M) -> anyhow::Result<()> {
+impl<M: TransportMessage> UdpTransport<M> {
+    /// The datagrams of `message`, each with the Non-ESP Marker this port needs.
+    fn encode(&mut self, message: &M) -> anyhow::Result<Vec<Bytes>> {
+        trace!("Sending ISAKMP message: {:#?}", message);
+
         let datagrams = self
             .codec
             .encode_datagrams(message, MAX_IKE_DATAGRAM - self.message_offset)?;
 
-        trace!("Sending ISAKMP message: {:#?}", message);
+        Ok(datagrams
+            .into_iter()
+            .map(|data| {
+                if self.message_offset > 0 {
+                    let mut buffer = Vec::with_capacity(self.message_offset + data.len());
+                    buffer.extend(iter::repeat_n(0, self.message_offset));
+                    buffer.extend(&data);
+                    buffer.into()
+                } else {
+                    data
+                }
+            })
+            .collect())
+    }
+}
 
-        self.start_keepalive();
-        touch(&self.last_sent);
+#[async_trait]
+impl<M: TransportMessage> IsakmpTransport<M> for UdpTransport<M> {
+    async fn send(&mut self, message: &M) -> anyhow::Result<()> {
+        let datagrams = self.encode(message)?;
+        self.send_datagrams(&datagrams).await
+    }
 
-        for data in datagrams {
-            debug!(
-                "Sending ISAKMP message, len: {}, to: {}",
-                data.len(),
-                self.socket.peer_addr()?
-            );
-            trace!("Sending raw bytes: {}", hex::encode(&data));
-
-            if self.message_offset > 0 {
-                let mut send_buffer = Vec::with_capacity(self.message_offset + data.len());
-                send_buffer.extend(iter::repeat_n(0, self.message_offset));
-                send_buffer.extend(&data);
-                self.socket.send(&send_buffer).await?;
-            } else {
-                self.socket.send(&data).await?;
-            }
-        }
-
+    async fn send_request(&mut self, message: &M) -> anyhow::Result<()> {
+        let datagrams = self.encode(message)?;
+        self.send_datagrams(&datagrams).await?;
+        self.last_request = datagrams;
         Ok(())
+    }
+
+    async fn retransmit(&mut self) -> anyhow::Result<()> {
+        debug!("Retransmitting the last ISAKMP request");
+        let datagrams = std::mem::take(&mut self.last_request);
+        let result = self.send_datagrams(&datagrams).await;
+        self.last_request = datagrams;
+        result
+    }
+
+    fn is_reliable(&self) -> bool {
+        false
     }
 
     async fn receive(&mut self, timeout: Duration) -> anyhow::Result<M> {
@@ -367,6 +404,25 @@ mod tests {
 
         transport.enable_keepalive();
         assert!(transport.keepalive.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_retransmit_resends_the_request_not_a_response() {
+        let (mut transport, gateway) = natt_pair(Duration::from_secs(60)).await;
+
+        transport
+            .send_request(&TestMessage(Bytes::from_static(b"request")))
+            .await
+            .unwrap();
+        transport
+            .send(&TestMessage(Bytes::from_static(b"response")))
+            .await
+            .unwrap();
+        transport.retransmit().await.unwrap();
+
+        assert_eq!(recv(&gateway).await, b"\0\0\0\0request");
+        assert_eq!(recv(&gateway).await, b"\0\0\0\0response");
+        assert_eq!(recv(&gateway).await, b"\0\0\0\0request");
     }
 
     #[test]

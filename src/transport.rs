@@ -42,6 +42,26 @@ pub trait IsakmpTransport<M> {
         self.receive(timeout).await
     }
 
+    /// Sends a request that `retransmit` can send again until its response arrives. Responses go out with
+    /// `send` and leave it in place: the peer's own requests may be answered while ours is outstanding.
+    async fn send_request(&mut self, message: &M) -> anyhow::Result<()>
+    where
+        M: Sync,
+    {
+        self.send(message).await
+    }
+
+    /// Sends the last request again exactly as it first went out, so that the peer recognises it as a
+    /// retransmission and replays its response instead of processing the request twice (RFC 7296 §2.1).
+    async fn retransmit(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Whether a message once sent always arrives, leaving nothing for `retransmit` to do.
+    fn is_reliable(&self) -> bool {
+        true
+    }
+
     /// Keeps an idle IKE channel open from now on. Off until the IKE SA is established: a gateway may drop
     /// a negotiation that receives a NAT-keepalive while it waits for the user to log in (snx-rs#279).
     fn enable_keepalive(&mut self) {}

@@ -10,6 +10,7 @@ use anyhow::Context;
 use bytes::{BufMut, Bytes, BytesMut};
 use openssl::sha::sha1;
 use rand::random;
+use tokio::time::{Instant, error::Elapsed};
 use tracing::{debug, trace, warn};
 
 use crate::{
@@ -54,6 +55,12 @@ impl std::error::Error for ExchangeRejected {}
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
+// RFC 7296 §2.1: the initiator retransmits with an exponential backoff until the exchange times out. Starting
+// at one second, IKE_SA_INIT is sent four times in its 10 seconds before giving up. Only IKE_SA_INIT
+// retransmits so far: how the gateway treats a retransmitted IKE_AUTH while it holds the response for an MFA
+// approval has not been observed.
+const RETRANSMIT_INITIAL: Duration = Duration::from_secs(1);
+const RETRANSMIT_MAX: Duration = Duration::from_secs(16);
 
 const MAX_SA_INIT_ATTEMPTS: usize = 6;
 
@@ -263,7 +270,8 @@ impl Ikev2Service {
             );
 
             let request = self.build_sa_init(local, gateway, cookie.as_ref());
-            let response = self.transport.send_receive(&request, self.socket_timeout).await?;
+            self.transport.send_request(&request).await?;
+            let response = self.receive_response(self.socket_timeout).await?;
 
             // A responder under load answers with a cookie instead of an SA and expects the same request back with the cookie attached.
             if cookie.is_none()
@@ -938,6 +946,35 @@ impl Ikev2Service {
         Ok(response)
     }
 
+    /// Receives the next message within `timeout`, sending the outstanding request again whenever a backoff
+    /// interval passes without one: a single lost datagram would otherwise fail the whole exchange.
+    async fn receive_response(&mut self, timeout: Duration) -> anyhow::Result<Ikev2Message> {
+        if self.transport.is_reliable() {
+            return self.transport.receive(timeout).await;
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut interval = RETRANSMIT_INITIAL;
+        let mut retransmissions = 0;
+
+        loop {
+            let wait = deadline.min(Instant::now() + interval);
+            match self
+                .transport
+                .receive(wait.saturating_duration_since(Instant::now()))
+                .await
+            {
+                Err(e) if e.is::<Elapsed>() && Instant::now() < deadline => {
+                    retransmissions += 1;
+                    debug!("No response in {:?}, retransmission {}", interval, retransmissions);
+                    self.transport.retransmit().await?;
+                    interval = (interval * 2).min(RETRANSMIT_MAX);
+                }
+                result => return result,
+            }
+        }
+    }
+
     pub async fn rekey_child_sa(&mut self) -> anyhow::Result<ChildSaResult> {
         debug!("Rekeying the child SA");
 
@@ -1583,6 +1620,78 @@ mod tests {
         }
 
         fn disconnect(&mut self) {}
+    }
+
+    /// A [`ScriptedTransport`] over UDP that loses the first `losses` responses, each found missing once
+    /// the full wait has passed.
+    struct LossyTransport {
+        script: ScriptedTransport,
+        losses: usize,
+        retransmissions: Arc<Mutex<usize>>,
+    }
+
+    #[async_trait]
+    impl IsakmpTransport<Ikev2Message> for LossyTransport {
+        async fn send(&mut self, message: &Ikev2Message) -> anyhow::Result<()> {
+            self.script.send(message).await
+        }
+
+        async fn receive(&mut self, timeout: Duration) -> anyhow::Result<Ikev2Message> {
+            if self.losses == 0 {
+                return self.script.receive(timeout).await;
+            }
+            self.losses -= 1;
+            Ok(tokio::time::timeout(timeout, std::future::pending()).await?)
+        }
+
+        async fn retransmit(&mut self) -> anyhow::Result<()> {
+            *self.retransmissions.lock().unwrap() += 1;
+            Ok(())
+        }
+
+        fn is_reliable(&self) -> bool {
+            false
+        }
+
+        fn disconnect(&mut self) {}
+    }
+
+    fn new_lossy_service(losses: usize) -> (Ikev2Service, Script, Arc<Mutex<usize>>) {
+        let (service, script) = new_service(|spi| vec![sa_init_response(spi, DhGroup::Modp1024, false)]);
+        let retransmissions = Arc::new(Mutex::new(0));
+        let transport = LossyTransport {
+            script: ScriptedTransport(script.clone()),
+            losses,
+            retransmissions: retransmissions.clone(),
+        };
+        let service = Ikev2Service::new(Box::new(transport), service.session).unwrap();
+        (service, script, retransmissions)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_sa_init_retransmits_until_answered() {
+        let (mut service, script, retransmissions) = new_lossy_service(3);
+        let started = Instant::now();
+
+        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+
+        assert!(service.session.is_keyed());
+        assert_eq!(script.requests().len(), 1);
+        assert_eq!(*retransmissions.lock().unwrap(), 3);
+        // the backoff doubles from one second: 1 + 2 + 4
+        assert_eq!(started.elapsed(), Duration::from_secs(7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_sa_init_times_out_when_nothing_comes_back() {
+        let (mut service, _, retransmissions) = new_lossy_service(usize::MAX);
+        let started = Instant::now();
+
+        let error = service.do_sa_init(LOCAL, GATEWAY).await.unwrap_err();
+
+        assert!(error.is::<Elapsed>());
+        assert_eq!(*retransmissions.lock().unwrap(), 3);
+        assert_eq!(started.elapsed(), DEFAULT_TIMEOUT);
     }
 
     /// A service whose script is built around the SPI the session just picked.
