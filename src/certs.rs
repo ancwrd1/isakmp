@@ -124,26 +124,30 @@ fn server_names(server_name: Option<&str>, server_ip: Option<Ipv4Addr>) -> anyho
     Ok(names)
 }
 
-/// Accepts the certificates when any of them has one of the given RFC 1751-encoded fingerprints:
-/// the first 16 bytes of its SHA-1 digest, as the Check Point client displays them.
+/// Accepts the gateway certificate when it has one of the given RFC 1751-encoded fingerprints: the first
+/// 16 bytes of its SHA-1 digest, as the Check Point client displays them. Check Point publishes them as
+/// `internal_ca_fingerprint`, but a live gateway showed they are of its own certificate, not of the CA.
+///
+/// Only the first certificate is checked: it carries the key AUTH is verified with (RFC 7296 §3.6), so a
+/// match further down would let a peer sign with its own key while presenting the real gateway's
+/// certificate alongside.
 fn validate_fingerprints(certs: &[Bytes], fingerprints: &[String]) -> anyhow::Result<()> {
     for fp in fingerprints {
         debug!("Trusted gateway fingerprint: {}", fp);
     }
 
-    for cert in certs {
-        let cert_list = CertList::from_ipsec(&[cert])?;
-        let fingerprint = key_to_english(cert_list.fingerprint()[0..16].try_into()?).join(" ");
+    let cert = certs.first().context("No gateway certificate to validate")?;
+    let cert_list = CertList::from_ipsec(&[cert])?;
+    let fingerprint = key_to_english(cert_list.fingerprint()[0..16].try_into()?).join(" ");
 
-        debug!("Fingerprint for: {}: {}", cert_list.subject_name(), fingerprint);
+    debug!("Fingerprint for: {}: {}", cert_list.subject_name(), fingerprint);
 
-        if fingerprints.contains(&fingerprint) {
-            debug!("Gateway certificate fingerprint validation succeeded");
-            return Ok(());
-        }
+    if fingerprints.contains(&fingerprint) {
+        debug!("Gateway certificate fingerprint validation succeeded");
+        Ok(())
+    } else {
+        anyhow::bail!("Gateway certificate fingerprint validation failed!");
     }
-
-    anyhow::bail!("Gateway certificate fingerprint validation failed!");
 }
 
 /// Builds a chain from the end-entity certificate to a root in the system store or in `roots`, and checks
@@ -1024,20 +1028,41 @@ mod tests {
     #[tokio::test]
     async fn test_fingerprint_validation() {
         let (ca, gateway) = internal_ca();
-        let certs = [gateway, ca.clone()];
 
-        // any certificate the gateway sent may carry the fingerprint, the CA's included;
         // the server name plays no part
-        let trusted = IkeCertificateValidation::Fingerprints(vec![fingerprint(&ca)]);
-        validate_peer_certificates(&certs, &trusted, Some("other.example.com"), None)
-            .await
-            .unwrap();
+        let trusted = IkeCertificateValidation::Fingerprints(vec![fingerprint(&gateway)]);
+        validate_peer_certificates(
+            &[gateway.clone(), ca.clone()],
+            &trusted,
+            Some("other.example.com"),
+            None,
+        )
+        .await
+        .unwrap();
 
-        let other = IkeCertificateValidation::Fingerprints(vec![fingerprint(&internal_ca().0)]);
-        assert!(validate_peer_certificates(&certs, &other, None, None).await.is_err());
+        // the gateway certificate must come first, as the one AUTH is verified with
+        let (_, impostor) = internal_ca();
+        assert!(
+            validate_peer_certificates(&[impostor, gateway.clone()], &trusted, None, None)
+                .await
+                .is_err()
+        );
+
+        let ca_only = IkeCertificateValidation::Fingerprints(vec![fingerprint(&ca)]);
+        assert!(
+            validate_peer_certificates(&[gateway.clone(), ca], &ca_only, None, None)
+                .await
+                .is_err()
+        );
 
         let empty = IkeCertificateValidation::Fingerprints(Vec::new());
-        assert!(validate_peer_certificates(&certs, &empty, None, None).await.is_err());
+        assert!(
+            validate_peer_certificates(std::slice::from_ref(&gateway), &empty, None, None)
+                .await
+                .is_err()
+        );
+
+        assert!(validate_peer_certificates(&[], &trusted, None, None).await.is_err());
     }
 
     #[tokio::test]

@@ -2838,7 +2838,7 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(err.contains("fingerprint validation failed"), "{err}");
+        assert!(err.contains("No gateway certificate to validate"), "{err}");
         assert_eq!(script.requests().len(), 2);
     }
 
