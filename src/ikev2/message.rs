@@ -114,12 +114,14 @@ impl Ikev2Message {
 }
 
 impl CheckInformational for Ikev2Message {
-    /// Only INFORMATIONAL exchanges abort here. Error notifies in an
+    /// Only INFORMATIONAL responses abort here. Error notifies in an
     /// IKE_SA_INIT or IKE_AUTH response are left to the exchange state machine,
     /// which has the context to act on the recoverable ones — COOKIE,
-    /// INVALID_KE_PAYLOAD — by retrying rather than failing.
+    /// INVALID_KE_PAYLOAD — by retrying rather than failing. A request carrying
+    /// one, such as INVALID_SPI, still needs an answer, or the peer retransmits
+    /// it until it gives up on the SA.
     fn check_informational(&self) -> anyhow::Result<()> {
-        if self.exchange_type != ExchangeType::Informational {
+        if self.exchange_type != ExchangeType::Informational || !self.is_response() {
             return Ok(());
         }
 

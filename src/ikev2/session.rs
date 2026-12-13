@@ -225,6 +225,96 @@ impl Ikev2Session {
     pub fn set_lifetime(&self, lifetime: Duration) {
         self.inner().lifetime = lifetime;
     }
+
+    /// The SK payload keys for a message with these SPIs: those of the IKE SA a rekey replaced, while the
+    /// peer has yet to delete it, otherwise the current ones.
+    pub fn crypt_for(&self, initiator_spi: u64, responder_spi: u64) -> Option<Arc<Ikev2Crypt>> {
+        let inner = self.inner();
+        match &inner.previous {
+            Some(previous) if previous.matches(initiator_spi, responder_spi) => previous.crypt.clone(),
+            _ => inner.crypt.clone(),
+        }
+    }
+
+    /// Whether we are the original initiator of the IKE SA a message with these SPIs belongs to, which
+    /// RFC 7296 §3.1 has its Initiator flag tell.
+    pub fn is_original_initiator(&self, initiator_spi: u64, responder_spi: u64) -> bool {
+        let inner = self.inner();
+        let session_type = match &inner.previous {
+            Some(previous) if previous.matches(initiator_spi, responder_spi) => previous.session_type,
+            _ => inner.session_type,
+        };
+        session_type == SessionType::Initiator
+    }
+
+    /// Whether these are the SPIs of the IKE SA a rekey replaced.
+    pub fn is_previous_sa(&self, initiator_spi: u64, responder_spi: u64) -> bool {
+        self.inner()
+            .previous
+            .as_ref()
+            .is_some_and(|previous| previous.matches(initiator_spi, responder_spi))
+    }
+
+    /// Drops the keys of the IKE SA a rekey replaced, once the peer has deleted it.
+    pub fn forget_previous_sa(&self) {
+        self.inner().previous = None;
+    }
+
+    /// Keys the IKE SA that replaces this one when the peer rekeys it (RFC 7296 §2.18). Nothing changes
+    /// until [`Ikev2Session::install_ike_sa`]: the response still goes out under the old keys.
+    pub fn prepare_ike_sa_rekey(
+        &self,
+        proposal: Ikev2SaProposal,
+        public_key_i: Bytes,
+        nonce_i: Bytes,
+    ) -> anyhow::Result<RekeyedIkeSa> {
+        self.inner().prepare_ike_sa_rekey(proposal, public_key_i, nonce_i)
+    }
+
+    /// Switches to the IKE SA from [`Ikev2Session::prepare_ike_sa_rekey`], keeping the old one's keys
+    /// until the peer deletes it.
+    pub fn install_ike_sa(&self, rekeyed: RekeyedIkeSa) {
+        self.inner().install_ike_sa(rekeyed)
+    }
+}
+
+/// An IKE SA keyed by a rekey and not yet installed.
+pub struct RekeyedIkeSa {
+    crypto: Arc<Crypto>,
+    integrity: IntegrityAlgorithm,
+    initiator: Arc<EndpointData>,
+    responder: Arc<EndpointData>,
+    session_keys: Arc<Ikev2SessionKeys>,
+    crypt: Arc<Ikev2Crypt>,
+}
+
+impl RekeyedIkeSa {
+    /// Our KE payload data, as the responder of the rekey.
+    pub fn public_key(&self) -> Bytes {
+        self.responder.public_key.clone()
+    }
+
+    pub fn nonce(&self) -> Bytes {
+        self.responder.nonce.clone()
+    }
+
+    pub fn dh_group(&self) -> GroupType {
+        self.crypto.group_type()
+    }
+}
+
+/// The IKE SA a rekey replaced: the peer deletes it under its own keys after the rekey.
+struct PreviousIkeSa {
+    initiator_spi: u64,
+    responder_spi: u64,
+    session_type: SessionType,
+    crypt: Option<Arc<Ikev2Crypt>>,
+}
+
+impl PreviousIkeSa {
+    fn matches(&self, initiator_spi: u64, responder_spi: u64) -> bool {
+        self.initiator_spi == initiator_spi && self.responder_spi == responder_spi
+    }
 }
 
 impl IsakmpSession for Ikev2Session {
@@ -285,6 +375,9 @@ struct Ikev2SessionStore {
     lifetime: Duration,
     timestamp: u64,
     message_id: u32,
+    // a peer's rekey makes us the responder of the new IKE SA; earlier blobs never had one
+    #[serde(default)]
+    session_type: SessionType,
 }
 
 struct Ikev2SessionImpl {
@@ -307,6 +400,7 @@ struct Ikev2SessionImpl {
     lifetime: Duration,
     timestamp: u64,
     message_id: u32,
+    previous: Option<PreviousIkeSa>,
 }
 
 impl Ikev2SessionImpl {
@@ -356,6 +450,7 @@ impl Ikev2SessionImpl {
             lifetime: Duration::default(),
             timestamp: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs(),
             message_id: 0,
+            previous: None,
         })
     }
 
@@ -475,22 +570,47 @@ impl Ikev2SessionImpl {
         let nonces = [self.initiator.nonce.as_ref(), self.responder.nonce.as_ref()].concat();
         let skeyseed = self.crypto.prf(&nonces, [shared_secret.as_ref()])?;
 
-        // prf+(SKEYSEED, Ni | Nr | SPIi | SPIr), cut into the seven keys
+        let (session_keys, crypt) = Self::derive_ike_keys(
+            &self.crypto,
+            self.integrity,
+            self.session_type,
+            &self.initiator,
+            &self.responder,
+            shared_secret,
+            skeyseed,
+        )?;
+
+        self.crypt = Some(Arc::new(crypt));
+        self.session_keys = Arc::new(session_keys);
+
+        Ok(())
+    }
+
+    /// `prf+(SKEYSEED, Ni | Nr | SPIi | SPIr)`, cut into the seven keys of RFC 7296 §2.14.
+    fn derive_ike_keys(
+        crypto: &Arc<Crypto>,
+        integrity: IntegrityAlgorithm,
+        session_type: SessionType,
+        initiator: &EndpointData,
+        responder: &EndpointData,
+        shared_secret: Bytes,
+        skeyseed: Bytes,
+    ) -> anyhow::Result<(Ikev2SessionKeys, Ikev2Crypt)> {
+        let nonces = [initiator.nonce.as_ref(), responder.nonce.as_ref()].concat();
+
         let mut seed = BytesMut::with_capacity(nonces.len() + 16);
         seed.put_slice(&nonces);
-        seed.put_u64(self.initiator.spi);
-        seed.put_u64(self.responder.spi);
+        seed.put_u64(initiator.spi);
+        seed.put_u64(responder.spi);
 
-        let prf_len = self.crypto.prf_len();
-        let integ_len = match self.integrity {
+        let prf_len = crypto.prf_len();
+        let integ_len = match integrity {
             IntegrityAlgorithm::None => 0,
-            _ => self.crypto.hash_len(),
+            _ => crypto.hash_len(),
         };
-        let enc_len = self.crypto.key_material_len();
+        let enc_len = crypto.key_material_len();
 
-        let keymat = self
-            .crypto
-            .prf_plus(&skeyseed, &seed, prf_len * 3 + integ_len * 2 + enc_len * 2)?;
+        let keymat = crypto.prf_plus(&skeyseed, &seed, prf_len * 3 + integ_len * 2 + enc_len * 2)?;
 
         let mut offset = 0;
         let mut take = |len: usize| {
@@ -521,21 +641,134 @@ impl Ikev2SessionImpl {
             sk_a: session_keys.sk_ar.clone(),
         };
 
-        let (outbound, inbound) = match self.session_type {
+        let (outbound, inbound) = match session_type {
             SessionType::Initiator => (initiator_keys, responder_keys),
             SessionType::Responder => (responder_keys, initiator_keys),
         };
 
-        self.crypt = Some(Arc::new(Ikev2Crypt::new(
-            self.crypto.clone(),
-            self.integrity,
-            outbound,
-            inbound,
-        )?));
+        let crypt = Ikev2Crypt::new(crypto.clone(), integrity, outbound, inbound)?;
 
-        self.session_keys = Arc::new(session_keys);
+        Ok((session_keys, crypt))
+    }
 
-        Ok(())
+    fn prepare_ike_sa_rekey(
+        &self,
+        proposal: Ikev2SaProposal,
+        public_key_i: Bytes,
+        nonce_i: Bytes,
+    ) -> anyhow::Result<RekeyedIkeSa> {
+        anyhow::ensure!(self.crypt.is_some(), "Cannot rekey an IKE SA that is not keyed");
+
+        let cipher = proposal.encryption.to_cipher_type(proposal.key_len)?;
+        let prf = proposal.prf.to_digest_type()?;
+
+        if proposal.encryption.is_aead() != (proposal.integrity == IntegrityAlgorithm::None) {
+            anyhow::bail!(
+                "Peer proposed {:?} with {:?} for the IKE SA, which cannot be keyed",
+                proposal.encryption,
+                proposal.integrity
+            );
+        }
+
+        let digest = match proposal.integrity {
+            IntegrityAlgorithm::None => prf,
+            integrity => integrity.to_digest_type()?,
+        };
+
+        let mut crypto = Crypto::with_parameters(digest, cipher, proposal.dh_group.to_group_type()?)?;
+        crypto.set_prf(prf);
+        let crypto = Arc::new(crypto);
+
+        let expected = crypto.group_type().public_key_len();
+        anyhow::ensure!(
+            public_key_i.len() == expected,
+            "Peer's public key is {} bytes, group {:?} wants {}",
+            public_key_i.len(),
+            crypto.group_type(),
+            expected
+        );
+
+        let shared_secret = crypto.shared_secret(&public_key_i)?;
+
+        // whichever side we were, the peer is the initiator of the new SA: it started the rekey
+        let peer = match self.session_type {
+            SessionType::Initiator => &self.responder,
+            SessionType::Responder => &self.initiator,
+        };
+        let local = match self.session_type {
+            SessionType::Initiator => &self.initiator,
+            SessionType::Responder => &self.responder,
+        };
+
+        let initiator = Arc::new(EndpointData {
+            spi: proposal.initiator_spi,
+            public_key: public_key_i,
+            nonce: nonce_i,
+            ..(**peer).clone()
+        });
+        let responder = Arc::new(EndpointData {
+            spi: proposal.responder_spi,
+            public_key: crypto.public_key()?,
+            nonce: Bytes::copy_from_slice(&random::<[u8; NONCE_SIZE]>()),
+            ..(**local).clone()
+        });
+
+        // RFC 7296 §2.18: SKEYSEED = prf(SK_d (old), g^ir (new) | Ni | Nr), with the old SA's PRF, as the
+        // rekeying exchange belongs to the old SA
+        let skeyseed = self.crypto.prf(
+            &self.session_keys.sk_d,
+            [
+                shared_secret.as_ref(),
+                initiator.nonce.as_ref(),
+                responder.nonce.as_ref(),
+            ],
+        )?;
+
+        let (session_keys, crypt) = Self::derive_ike_keys(
+            &crypto,
+            proposal.integrity,
+            SessionType::Responder,
+            &initiator,
+            &responder,
+            shared_secret,
+            skeyseed,
+        )?;
+
+        debug!(
+            "Rekeyed IKE SA: {:?}/{} {:?} {:?} {:?}",
+            proposal.encryption, proposal.key_len, proposal.prf, proposal.integrity, proposal.dh_group
+        );
+
+        Ok(RekeyedIkeSa {
+            crypto,
+            integrity: proposal.integrity,
+            initiator,
+            responder,
+            session_keys: Arc::new(session_keys),
+            crypt: Arc::new(crypt),
+        })
+    }
+
+    fn install_ike_sa(&mut self, rekeyed: RekeyedIkeSa) {
+        self.previous = Some(PreviousIkeSa {
+            initiator_spi: self.initiator.spi,
+            responder_spi: self.responder.spi,
+            session_type: self.session_type,
+            crypt: self.crypt.take(),
+        });
+
+        self.session_type = SessionType::Responder;
+        self.crypto = rekeyed.crypto;
+        self.integrity = rekeyed.integrity;
+        self.initiator = rekeyed.initiator;
+        self.responder = rekeyed.responder;
+        self.session_keys = rekeyed.session_keys;
+        self.crypt = Some(rekeyed.crypt);
+        // the new SA's lifetime runs from now, and RFC 7296 §2.18 starts its Message IDs over
+        self.timestamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(self.timestamp, |now| now.as_secs());
+        self.message_id = 0;
     }
 
     fn signed_octets(&self, message: &Bytes, nonce: &Bytes, key: &[u8], id: &[u8]) -> anyhow::Result<Bytes> {
@@ -751,6 +984,8 @@ impl Ikev2SessionImpl {
         self.lifetime = store.lifetime;
         self.timestamp = store.timestamp;
         self.message_id = store.message_id;
+        self.session_type = store.session_type;
+        self.previous = None;
 
         let initiator_keys = DirectionalKeys {
             sk_e: self.session_keys.sk_ei.clone(),
@@ -790,6 +1025,7 @@ impl Ikev2SessionImpl {
             lifetime: self.lifetime,
             timestamp: self.timestamp,
             message_id: self.message_id,
+            session_type: self.session_type,
         };
 
         Ok(rmp_serde::to_vec(&store)?)
@@ -1635,16 +1871,31 @@ mod tests {
         assert_eq!(loaded_keys.sk_ar, keys.sk_ar);
         assert_eq!(loaded_keys.sk_pr, keys.sk_pr);
 
-        // the restored session frames exactly where the saved one left off: a
-        // peer loading the same store from the other side reads its messages
-        let request = message(ExchangeType::IkeAuth, Flags::INITIATOR, &session);
-        let encoded = session.new_codec().encode(&request).unwrap();
+        // the restored session frames exactly where the saved one left off: the
+        // peer, holding the original keys the other way round, reads its messages
+        let request = message(ExchangeType::IkeAuth, Flags::INITIATOR, &loaded);
+        let encoded = loaded.new_codec().encode(&request).unwrap();
 
-        let peer = test_session(SessionType::Responder);
-        peer.load(&saved).unwrap();
+        let peer_crypt = Ikev2Crypt::new(
+            session.crypto(),
+            session.integrity(),
+            DirectionalKeys {
+                sk_e: keys.sk_er.clone(),
+                sk_a: keys.sk_ar.clone(),
+            },
+            DirectionalKeys {
+                sk_e: keys.sk_ei.clone(),
+                sk_a: keys.sk_ai.clone(),
+            },
+        )
+        .unwrap();
 
         assert_eq!(
-            peer.new_codec().decode(&encoded).unwrap().unwrap().payloads,
+            Ikev2Codec::with_crypt(peer_crypt)
+                .decode(&encoded)
+                .unwrap()
+                .unwrap()
+                .payloads,
             request.payloads
         );
 

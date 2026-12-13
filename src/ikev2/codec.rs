@@ -134,10 +134,12 @@ enum CryptSource {
 }
 
 impl CryptSource {
-    fn crypt(&self) -> Option<Arc<Ikev2Crypt>> {
+    /// The keys of the IKE SA a message with these SPIs belongs to: after a rekey, the old SA's Delete still
+    /// travels under the old keys.
+    fn crypt(&self, initiator_spi: u64, responder_spi: u64) -> Option<Arc<Ikev2Crypt>> {
         match self {
             Self::Fixed(crypt) => crypt.clone(),
-            Self::Session(session) => session.crypt(),
+            Self::Session(session) => session.crypt_for(initiator_spi, responder_spi),
         }
     }
 }
@@ -488,7 +490,7 @@ impl IsakmpMessageCodec<Ikev2Message> for Ikev2Codec {
         let encoded = self.encode(message)?;
 
         // RFC 7383 §2.5.1: only a protected message too large for a datagram is fragmented
-        match self.source.crypt() {
+        match self.source.crypt(message.initiator_spi, message.responder_spi) {
             Some(crypt)
                 if encoded.len() > max_len
                     && self.fragmentation()
@@ -502,7 +504,7 @@ impl IsakmpMessageCodec<Ikev2Message> for Ikev2Codec {
 
     fn encode(&mut self, message: &Ikev2Message) -> anyhow::Result<Bytes> {
         // IKE_SA_INIT is the only exchange that travels unprotected
-        let encoded = match self.source.crypt() {
+        let encoded = match self.source.crypt(message.initiator_spi, message.responder_spi) {
             Some(crypt) if message.exchange_type != ExchangeType::IkeSaInit => {
                 self.encode_encrypted(message, &crypt)?
             }
@@ -553,7 +555,7 @@ impl IsakmpMessageCodec<Ikev2Message> for Ikev2Codec {
 
             let crypt = self
                 .source
-                .crypt()
+                .crypt(initiator_spi, responder_spi)
                 .context("Received an SK payload before the SA is keyed")?;
 
             let plaintext = Self::open(&crypt, data, ISAKMP_HEADER_LEN, PAYLOAD_HEADER_LEN)?;
@@ -561,7 +563,7 @@ impl IsakmpMessageCodec<Ikev2Message> for Ikev2Codec {
         } else if next_payload == PayloadType::EncryptedFragment {
             let crypt = self
                 .source
-                .crypt()
+                .crypt(initiator_spi, responder_spi)
                 .context("Received an SKF payload before the SA is keyed")?;
 
             match self.reassemble(&crypt, data, message_id, flags.contains(Flags::RESPONSE))? {
