@@ -7,7 +7,7 @@
 //! built with [`crate::model::registry`], so every value round-trips through
 //! an `Other` (or `Reserved`) fallback unchanged.
 
-use std::{fmt, time::Duration};
+use std::{fmt, net::Ipv4Addr, time::Duration};
 
 use bitflags::bitflags;
 use bytes::Bytes;
@@ -15,7 +15,7 @@ use bytes::Bytes;
 pub use crate::model::VID_CHECKPOINT;
 use crate::{
     crypto::DigestType,
-    model::{EspAuthentication, registry},
+    model::{EspAuthentication, IkeCertificateValidation, registry},
 };
 
 pub const VID_FRAGMENTATION: &[u8] = b"\x40\x48\xb7\xd5\x6e\xbc\xe8\x85\x25\xe7\xde\x7f\x00\xd6\xc2\xd3";
@@ -441,6 +441,10 @@ pub struct EspProposal {
 #[derive(Debug, Clone, Eq, PartialEq, Default)]
 pub struct IdentityRequest {
     pub auth_blob: String,
-    pub internal_ca_fingerprints: Vec<String>,
+    pub certificate_validation: IkeCertificateValidation,
+    /// Gateway host name the certificate must be valid for, under trusted-anchor validation
+    pub server_name: Option<String>,
+    /// Gateway address the certificate must be valid for, under trusted-anchor validation
+    pub server_ip: Option<Ipv4Addr>,
     pub with_mfa: bool,
 }

@@ -1,4 +1,5 @@
 use std::{
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -20,10 +21,19 @@ use openssl::{
     stack::Stack,
     x509::{X509, X509NameRef, X509StoreContext, store::X509StoreBuilder},
 };
+use rustls::{
+    client::danger::ServerCertVerifier,
+    crypto::CryptoProvider,
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
+use rustls_platform_verifier::Verifier;
 use secrecy::{ExposeSecret, SecretString};
 use tracing::{debug, trace};
 
-use crate::model::Identity;
+use crate::{
+    model::{Identity, IkeCertificateValidation},
+    rfc1751::key_to_english,
+};
 
 fn from_der_or_pem(data: &[u8]) -> anyhow::Result<X509> {
     Ok(X509::from_der(data).or_else(|_| X509::from_pem(data))?)
@@ -61,6 +71,121 @@ pub fn load_identity(identity: Identity) -> anyhow::Result<(bool, Option<Arc<dyn
         Identity::System { common_name } => (true, Some(Arc::new(macos::SystemCertificate::new(&common_name)?))),
         Identity::None => (false, None),
     })
+}
+
+/// Validates the certificates the gateway sent in its IKE AUTH exchange, the end-entity certificate
+/// first, as RFC 7296 §3.6 requires of the certificate whose key signs AUTH.
+///
+/// For [`IkeCertificateValidation::TrustedAnchors`] the end-entity certificate must also be valid for
+/// `server_name` or `server_ip`, at least one of which must be given.
+pub async fn validate_peer_certificates(
+    certs: &[Bytes],
+    validation: &IkeCertificateValidation,
+    server_name: Option<&str>,
+    server_ip: Option<Ipv4Addr>,
+) -> anyhow::Result<()> {
+    match validation {
+        IkeCertificateValidation::None => {
+            debug!("Gateway certificate validation is disabled");
+            Ok(())
+        }
+        IkeCertificateValidation::Fingerprints(fingerprints) => validate_fingerprints(certs, fingerprints),
+        IkeCertificateValidation::TrustedAnchors(roots) => {
+            let names = server_names(server_name, server_ip)?;
+
+            // the platform verifier may block on the OS store or on network revocation checks
+            let certs = certs.to_vec();
+            let roots = roots.clone();
+            tokio::task::spawn_blocking(move || validate_trust_chain(&certs, &roots, &names)).await?
+        }
+    }
+}
+
+/// The names the gateway certificate may be valid for: the host name first, then the address.
+fn server_names(server_name: Option<&str>, server_ip: Option<Ipv4Addr>) -> anyhow::Result<Vec<ServerName<'static>>> {
+    let mut names = Vec::new();
+
+    if let Some(server_name) = server_name {
+        names.push(
+            ServerName::try_from(server_name.to_owned())
+                .with_context(|| format!("Invalid gateway server name: {server_name}"))?,
+        );
+    }
+
+    if let Some(server_ip) = server_ip {
+        names.push(ServerName::from(IpAddr::V4(server_ip)));
+    }
+
+    anyhow::ensure!(
+        !names.is_empty(),
+        "Gateway certificate validation needs the server name or IP address"
+    );
+
+    Ok(names)
+}
+
+/// Accepts the certificates when any of them has one of the given RFC 1751-encoded fingerprints:
+/// the first 16 bytes of its SHA-1 digest, as the Check Point client displays them.
+fn validate_fingerprints(certs: &[Bytes], fingerprints: &[String]) -> anyhow::Result<()> {
+    for fp in fingerprints {
+        debug!("Trusted gateway fingerprint: {}", fp);
+    }
+
+    for cert in certs {
+        let cert_list = CertList::from_ipsec(&[cert])?;
+        let fingerprint = key_to_english(cert_list.fingerprint()[0..16].try_into()?).join(" ");
+
+        debug!("Fingerprint for: {}: {}", cert_list.subject_name(), fingerprint);
+
+        if fingerprints.contains(&fingerprint) {
+            debug!("Gateway certificate fingerprint validation succeeded");
+            return Ok(());
+        }
+    }
+
+    anyhow::bail!("Gateway certificate fingerprint validation failed!");
+}
+
+/// Builds a chain from the end-entity certificate to a root in the system store or in `roots`, and checks
+/// that the end-entity certificate is valid for one of `names`.
+fn validate_trust_chain(certs: &[Bytes], roots: &[Bytes], names: &[ServerName<'static>]) -> anyhow::Result<()> {
+    // the gateway may send PEM as well as DER, which the verifier does not take
+    let certs = CertList::from_ipsec(&certs.iter().collect::<Vec<_>>())?;
+
+    debug!("Validating gateway certificate chain for: {}", certs.subject_name());
+
+    let certs = certs.certs();
+    let (end_entity, intermediates) = certs.split_first().context("No gateway certificate to validate")?;
+
+    let provider = CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls_openssl::default_provider()));
+
+    let extra_roots = roots.iter().map(|root| CertificateDer::from(root.to_vec()));
+    let verifier = Verifier::new_with_extra_roots(extra_roots, provider)?;
+
+    let end_entity = CertificateDer::from(end_entity.as_ref());
+    let intermediates = intermediates
+        .iter()
+        .map(|cert| CertificateDer::from(cert.as_ref()))
+        .collect::<Vec<_>>();
+
+    let mut errors = Vec::new();
+
+    for name in names {
+        match verifier.verify_server_cert(&end_entity, &intermediates, name, &[], UnixTime::now()) {
+            Ok(_) => {
+                debug!("Gateway certificate chain validation succeeded for {}", name.to_str());
+                return Ok(());
+            }
+            Err(e) => {
+                debug!("Gateway certificate is not valid for {}: {e}", name.to_str());
+                errors.push(format!("{}: {e}", name.to_str()));
+            }
+        }
+    }
+
+    anyhow::bail!("Gateway certificate chain validation failed: {}", errors.join("; "));
 }
 
 pub trait ClientCertificate {
@@ -811,5 +936,172 @@ pub mod macos {
                 .map_err(|e| anyhow!("SecKeyCreateSignature failed: {}", e))?;
             Ok(signature.into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use openssl::{
+        asn1::Asn1Time,
+        bn::{BigNum, MsbOption},
+        rsa::Rsa,
+        x509::{
+            X509NameBuilder,
+            extension::{BasicConstraints, SubjectAlternativeName},
+        },
+    };
+
+    use super::*;
+
+    const GATEWAY_NAME: &str = "gw.example.com";
+    const GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+
+    /// A certificate signed by `issuer`, or self-signed without one. A CA when `ca`, otherwise a gateway
+    /// certificate valid for [`GATEWAY_NAME`] and [`GATEWAY_IP`].
+    fn certificate(cn: &str, key: &PKey<Private>, issuer: Option<(&X509, &PKey<Private>)>, ca: bool) -> X509 {
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", cn).unwrap();
+        let name = name.build();
+
+        let mut serial = BigNum::new().unwrap();
+        serial.rand(64, MsbOption::MAYBE_ZERO, false).unwrap();
+
+        let mut builder = X509::builder().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_serial_number(&serial.to_asn1_integer().unwrap()).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder
+            .set_issuer_name(issuer.map_or(&name, |(cert, _)| cert.subject_name()))
+            .unwrap();
+        builder.set_pubkey(key).unwrap();
+        builder.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        builder.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+
+        let mut constraints = BasicConstraints::new();
+        if ca {
+            constraints.critical().ca();
+        } else {
+            let san = SubjectAlternativeName::new()
+                .dns(GATEWAY_NAME)
+                .ip(&GATEWAY_IP.to_string())
+                .build(&builder.x509v3_context(issuer.map(|(cert, _)| cert.as_ref()), None))
+                .unwrap();
+            builder.append_extension(san).unwrap();
+        }
+        builder.append_extension(constraints.build().unwrap()).unwrap();
+
+        builder
+            .sign(issuer.map_or(key, |(_, key)| key), MessageDigest::sha256())
+            .unwrap();
+        builder.build()
+    }
+
+    fn rsa_key() -> PKey<Private> {
+        PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap()
+    }
+
+    /// An internal CA and the gateway certificate it issued, both DER-encoded.
+    fn internal_ca() -> (Bytes, Bytes) {
+        let ca_key = rsa_key();
+        let ca = certificate("Internal CA", &ca_key, None, true);
+        let gateway = certificate("gateway", &rsa_key(), Some((&ca, &ca_key)), false);
+
+        (ca.to_der().unwrap().into(), gateway.to_der().unwrap().into())
+    }
+
+    fn fingerprint(cert: &Bytes) -> String {
+        let cert_list = CertList::from_ipsec(&[cert]).unwrap();
+        key_to_english(cert_list.fingerprint()[0..16].try_into().unwrap()).join(" ")
+    }
+
+    #[tokio::test]
+    async fn test_no_validation_accepts_anything() {
+        validate_peer_certificates(&[], &IkeCertificateValidation::None, None, None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_fingerprint_validation() {
+        let (ca, gateway) = internal_ca();
+        let certs = [gateway, ca.clone()];
+
+        // any certificate the gateway sent may carry the fingerprint, the CA's included;
+        // the server name plays no part
+        let trusted = IkeCertificateValidation::Fingerprints(vec![fingerprint(&ca)]);
+        validate_peer_certificates(&certs, &trusted, Some("other.example.com"), None)
+            .await
+            .unwrap();
+
+        let other = IkeCertificateValidation::Fingerprints(vec![fingerprint(&internal_ca().0)]);
+        assert!(validate_peer_certificates(&certs, &other, None, None).await.is_err());
+
+        let empty = IkeCertificateValidation::Fingerprints(Vec::new());
+        assert!(validate_peer_certificates(&certs, &empty, None, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_trusted_anchor_validation() {
+        let (ca, gateway) = internal_ca();
+        let trusted = IkeCertificateValidation::TrustedAnchors(vec![ca.clone()]);
+
+        let single = std::slice::from_ref(&gateway);
+        let chain = [gateway.clone(), ca];
+
+        validate_peer_certificates(single, &trusted, Some(GATEWAY_NAME), None)
+            .await
+            .unwrap();
+        validate_peer_certificates(&chain, &trusted, Some(GATEWAY_NAME), Some(GATEWAY_IP))
+            .await
+            .unwrap();
+        validate_peer_certificates(single, &trusted, None, Some(GATEWAY_IP))
+            .await
+            .unwrap();
+
+        // either one matching is enough
+        validate_peer_certificates(single, &trusted, Some("other.example.com"), Some(GATEWAY_IP))
+            .await
+            .unwrap();
+        validate_peer_certificates(single, &trusted, Some(GATEWAY_NAME), Some(Ipv4Addr::new(192, 0, 2, 2)))
+            .await
+            .unwrap();
+
+        let err = validate_peer_certificates(single, &trusted, Some("other.example.com"), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("other.example.com"), "{err}");
+
+        assert!(
+            validate_peer_certificates(single, &trusted, None, Some(Ipv4Addr::new(192, 0, 2, 2)))
+                .await
+                .is_err()
+        );
+
+        let err = validate_peer_certificates(single, &trusted, None, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("needs the server name or IP address"), "{err}");
+
+        let other = IkeCertificateValidation::TrustedAnchors(vec![internal_ca().0]);
+        assert!(
+            validate_peer_certificates(single, &other, Some(GATEWAY_NAME), None)
+                .await
+                .is_err()
+        );
+
+        let system_only = IkeCertificateValidation::TrustedAnchors(Vec::new());
+        assert!(
+            validate_peer_certificates(single, &system_only, Some(GATEWAY_NAME), None)
+                .await
+                .is_err()
+        );
+
+        assert!(
+            validate_peer_certificates(&[], &trusted, Some(GATEWAY_NAME), None)
+                .await
+                .is_err()
+        );
     }
 }

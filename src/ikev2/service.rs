@@ -14,7 +14,7 @@ use tokio::time::{Instant, error::Elapsed};
 use tracing::{debug, trace, warn};
 
 use crate::{
-    certs::ClientCertificate,
+    certs::{ClientCertificate, validate_peer_certificates},
     crypto::GroupType,
     ikev2::{
         eap::EapMessage,
@@ -32,7 +32,7 @@ use crate::{
         session::Ikev2Session,
     },
     message::IKEV2_VERSION,
-    model::VID_CHECKPOINT,
+    model::{IkeCertificateValidation, VID_CHECKPOINT},
     payload::{BasicPayload, PayloadLike},
     session::{IsakmpSession, OfficeMode},
     transport::IsakmpTransport,
@@ -481,8 +481,12 @@ impl Ikev2Service {
 pub struct Ikev2AuthRequest {
     pub username: String,
     pub auth_blob: String,
-    pub address: Option<Ipv4Addr>,
     pub machine_name: Option<String>,
+    pub certificate_validation: IkeCertificateValidation,
+    /// Gateway host name the certificate must be valid for, under trusted-anchor validation
+    pub server_name: Option<String>,
+    /// Gateway address the certificate must be valid for, under trusted-anchor validation
+    pub server_ip: Option<Ipv4Addr>,
 }
 
 #[derive(Debug, Clone)]
@@ -607,7 +611,6 @@ impl Ikev2Service {
             &client_auth,
             &id_i,
             esp_spi,
-            request.address,
             Bytes::from(request.auth_blob.into_bytes()),
         )?;
 
@@ -619,6 +622,14 @@ impl Ikev2Service {
         }
 
         let (id_r, certificates) = self.authenticate_responder(&response)?;
+
+        validate_peer_certificates(
+            &certificates,
+            &request.certificate_validation,
+            request.server_name.as_deref(),
+            request.server_ip,
+        )
+        .await?;
 
         self.auth = Some(AuthContext {
             id_i,
@@ -658,7 +669,6 @@ impl Ikev2Service {
         client_auth: &ClientAuth,
         id_i: &IdentificationPayload,
         esp_spi: u32,
-        address: Option<Ipv4Addr>,
         auth_blob: Bytes,
     ) -> anyhow::Result<Vec<Payload>> {
         let mut payloads = vec![Payload::IdentificationInitiator(id_i.clone())];
@@ -690,7 +700,8 @@ impl Ikev2Service {
         }
 
         payloads.extend([
-            Payload::Configuration(Self::build_config_request(address, true)),
+            // an empty INTERNAL_IP4_ADDRESS lets the gateway assign the office mode address
+            Payload::Configuration(Self::build_config_request(None, true)),
             Payload::SecurityAssociation(SecurityAssociationPayload {
                 proposals: Self::build_esp_proposals(esp_spi),
             }),
@@ -2321,8 +2332,10 @@ mod tests {
         Ikev2AuthRequest {
             username: "testuser".to_owned(),
             auth_blob: "(\n\t:clientType (TRAC)\n)".to_owned(),
-            address: None,
             machine_name: None,
+            certificate_validation: IkeCertificateValidation::None,
+            server_name: None,
+            server_ip: None,
         }
     }
 
@@ -2798,6 +2811,35 @@ mod tests {
 
         let err = service.do_auth(auth_request()).await.unwrap_err().to_string();
         assert!(err.contains("AUTH does not match"), "{err}");
+    }
+
+    /// The responder's AUTH verifies, but the caller asked for its certificate to be validated
+    /// and it sent none: the exchange stops before the EAP loop starts.
+    #[tokio::test]
+    async fn test_ike_auth_validates_the_responder_certificate() {
+        let (mut service, script) = authenticated_service().await;
+
+        script.push(ike_auth_response(
+            &service,
+            1,
+            vec![
+                Payload::IdentificationResponder(responder_id()),
+                Payload::Authentication(responder_auth(&service.session)),
+                eap(EapCode::Request, Some(EapType::GenericTokenCard), b"Password:"),
+            ],
+        ));
+
+        let err = service
+            .do_auth(Ikev2AuthRequest {
+                certificate_validation: IkeCertificateValidation::Fingerprints(vec!["ABE HAT".to_owned()]),
+                ..auth_request()
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("fingerprint validation failed"), "{err}");
+        assert_eq!(script.requests().len(), 2);
     }
 
     #[tokio::test]

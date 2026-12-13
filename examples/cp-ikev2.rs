@@ -13,7 +13,7 @@ use isakmp::{
         service::{Ikev2AuthRequest, Ikev2Service, Ikev2Step},
         session::Ikev2Session,
     },
-    model::Identity,
+    model::{Identity, IkeCertificateValidation},
     session::{IsakmpSession, SessionType},
     transport::UdpTransport,
 };
@@ -223,8 +223,10 @@ async fn main() -> anyhow::Result<()> {
         .do_auth(Ikev2AuthRequest {
             username,
             auth_blob: cp_auth_blob(&args.realm),
-            address: None,
             machine_name: args.machine_name,
+            certificate_validation: IkeCertificateValidation::None,
+            server_name: Some(args.address.clone()),
+            server_ip: Some(*gateway.ip()),
         })
         .await?;
 

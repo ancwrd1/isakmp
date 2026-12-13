@@ -4,17 +4,16 @@ use anyhow::Context;
 use byteorder::{BigEndian, ReadBytesExt};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use ipnet::Ipv4Net;
-use itertools::{Itertools, iproduct};
+use itertools::iproduct;
 use rand::random;
 use tracing::{debug, trace};
 
 use crate::{
-    certs::CertList,
+    certs::validate_peer_certificates,
     ikev1::{message::Ikev1Message, model::*, payload::*, session::Ikev1Session},
     message::IKEV1_VERSION,
     model::DataAttribute,
     payload::{BasicPayload, PayloadLike},
-    rfc1751::key_to_english,
     session::IsakmpSession,
     transport::IsakmpTransport,
 };
@@ -725,33 +724,13 @@ impl Ikev1Service {
             anyhow::bail!("Incomplete ID payload received!");
         };
 
-        for fp in &identity_request.internal_ca_fingerprints {
-            debug!("Trusted server fingerprint: {}", fp);
-        }
-
-        if identity_request.internal_ca_fingerprints.is_empty() {
-            debug!("No internal CA fingerprints specified, skipping validation");
-        } else {
-            let mut validation_result = false;
-
-            for cert in &certs {
-                let cert_list = CertList::from_ipsec(&[cert])?;
-                let fingerprint = key_to_english(cert_list.fingerprint()[0..16].try_into()?).join(" ");
-
-                debug!("Fingerprint for: {}: {}", cert_list.subject_name(), fingerprint);
-
-                if identity_request.internal_ca_fingerprints.iter().contains(&fingerprint) {
-                    validation_result = true;
-                    break;
-                }
-            }
-
-            if validation_result {
-                debug!("Internal IPSec certificate validation succeeded");
-            } else {
-                anyhow::bail!("Internal IPSec certificate validation failed!");
-            }
-        }
+        validate_peer_certificates(
+            &certs,
+            &identity_request.certificate_validation,
+            identity_request.server_name.as_deref(),
+            identity_request.server_ip,
+        )
+        .await?;
 
         let id_type = IdentityType::from(id.id_type);
         if id_type == IdentityType::Ipv4Address {

@@ -244,3 +244,15 @@ impl EspCryptMaterial {
         }
     }
 }
+
+/// How to validate internal gateway certificate during IKE AUTH exchange
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub enum IkeCertificateValidation {
+    /// No certificate validation
+    #[default]
+    None,
+    /// By RFC1751-encoded fingerprints
+    Fingerprints(Vec<String>),
+    /// By trusted system and/or custom root certificates (DER-encoded)
+    TrustedAnchors(Vec<Bytes>),
+}

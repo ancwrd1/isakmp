@@ -18,7 +18,7 @@ use isakmp::{
         service::Ikev1Service,
         session::Ikev1Session,
     },
-    model::Identity,
+    model::{Identity, IkeCertificateValidation},
     session::{IsakmpSession, OfficeMode, SessionType},
     transport::{TcptDataType, UdpTransport},
 };
@@ -297,7 +297,9 @@ async fn main() -> anyhow::Result<()> {
     let identity_request = IdentityRequest {
         auth_blob: cp_auth_blob(&cli.realm),
         with_mfa: matches!(identity, Identity::None),
-        internal_ca_fingerprints: Vec::new(),
+        certificate_validation: IkeCertificateValidation::None,
+        server_name: Some(address.clone()),
+        server_ip: Some(gateway_addr),
     };
 
     if let (Some(mut auth_attrs), message_id) = service.do_identity_protection(identity_request).await? {

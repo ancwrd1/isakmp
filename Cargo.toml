@@ -26,6 +26,9 @@ pnet_macros = "0.35"
 pnet_macros_support = "0.35"
 ipnet = "2"
 secrecy = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+rustls-platform-verifier = "0.7"
+rustls-openssl = { version = "0.4", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
