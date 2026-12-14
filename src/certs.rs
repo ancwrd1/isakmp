@@ -76,7 +76,7 @@ pub fn load_identity(identity: Identity) -> anyhow::Result<(bool, Option<Arc<dyn
 /// Validates the certificates the gateway sent in its IKE AUTH exchange, the end-entity certificate
 /// first, as RFC 7296 §3.6 requires of the certificate whose key signs AUTH.
 ///
-/// For [`IkeCertificateValidation::TrustedAnchors`] the end-entity certificate must also be valid for
+/// For [`IkeCertificateValidation::TrustedIssuers`] the end-entity certificate must also be valid for
 /// `server_name` or `server_ip`, at least one of which must be given.
 pub async fn validate_peer_certificates(
     certs: &[Bytes],
@@ -90,7 +90,7 @@ pub async fn validate_peer_certificates(
             Ok(())
         }
         IkeCertificateValidation::Fingerprints(fingerprints) => validate_fingerprints(certs, fingerprints),
-        IkeCertificateValidation::TrustedAnchors(roots) => {
+        IkeCertificateValidation::TrustedIssuers(roots) => {
             let names = server_names(server_name, server_ip)?;
 
             // the platform verifier may block on the OS store or on network revocation checks
@@ -1068,7 +1068,7 @@ mod tests {
     #[tokio::test]
     async fn test_trusted_anchor_validation() {
         let (ca, gateway) = internal_ca();
-        let trusted = IkeCertificateValidation::TrustedAnchors(vec![ca.clone()]);
+        let trusted = IkeCertificateValidation::TrustedIssuers(vec![ca.clone()]);
 
         let single = std::slice::from_ref(&gateway);
         let chain = [gateway.clone(), ca];
@@ -1109,14 +1109,14 @@ mod tests {
             .to_string();
         assert!(err.contains("needs the server name or IP address"), "{err}");
 
-        let other = IkeCertificateValidation::TrustedAnchors(vec![internal_ca().0]);
+        let other = IkeCertificateValidation::TrustedIssuers(vec![internal_ca().0]);
         assert!(
             validate_peer_certificates(single, &other, Some(GATEWAY_NAME), None)
                 .await
                 .is_err()
         );
 
-        let system_only = IkeCertificateValidation::TrustedAnchors(Vec::new());
+        let system_only = IkeCertificateValidation::TrustedIssuers(Vec::new());
         assert!(
             validate_peer_certificates(single, &system_only, Some(GATEWAY_NAME), None)
                 .await
