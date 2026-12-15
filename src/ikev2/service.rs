@@ -1008,6 +1008,10 @@ impl Ikev2Service {
 
         let replacing = self.session.esp_in().spi;
 
+        if replacing == 0 {
+            return self.establish_child_sa(None).await;
+        }
+
         match self.establish_child_sa(Some(replacing)).await {
             Err(e)
                 if e.downcast_ref::<ExchangeRejected>()
@@ -3638,6 +3642,60 @@ mod tests {
         );
     }
 
+    /// A resumed IKE SA replaces the child SA the saved session left on the gateway, rather than adding one
+    /// beside it.
+    #[tokio::test]
+    async fn test_rekey_after_resume_replaces_the_saved_child_sa() {
+        let (mut service, _script) = service_with_child_sa().await;
+        let saved_spi = Bytes::copy_from_slice(&service.session.esp_in().spi.to_be_bytes());
+        let office_mode = OfficeMode {
+            ccc_session: "937f6864e385550cb8c53b4fcb95e551".to_owned(),
+            username: String::new(),
+            ip_address: Ipv4Addr::new(172, 16, 10, 5),
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+            dns: Vec::new(),
+            domains: Vec::new(),
+        };
+        let data = service.save_session(&office_mode).unwrap();
+
+        let (mut restored, script) = new_service(|_| Vec::new());
+        restored.load_session(&data).unwrap();
+        let message_id = restored.message_id();
+
+        let mut payloads = vec![
+            esp_proposal(0x1234_5678),
+            Payload::Nonce(BasicPayload::new(Bytes::from_static(&[0x5a; 32]))),
+        ];
+        payloads.extend(selectors());
+        script.push(child_sa_response(
+            &restored,
+            ExchangeType::CreateChildSa,
+            message_id,
+            payloads,
+        ));
+        script.push(child_sa_response(
+            &restored,
+            ExchangeType::Informational,
+            message_id + 1,
+            Vec::new(),
+        ));
+
+        restored.rekey_child_sa().await.unwrap();
+
+        assert_eq!(restored.session.esp_out().spi, 0x1234_5678);
+        assert!(!restored.session.esp_in().sk_e.is_empty());
+
+        let requests = script.requests();
+        let [.., rekey, delete] = requests.as_slice() else {
+            panic!("expected two requests")
+        };
+        assert_eq!(rekey.find_notify(NotifyType::RekeySa).unwrap().spi, saved_spi);
+        let Some(Payload::Delete(delete)) = delete.payloads.first() else {
+            panic!("no DELETE")
+        };
+        assert_eq!(delete.spis, vec![saved_spi]);
+    }
+
     /// The selectors the gateway narrows a new child SA to reach the caller, as
     /// IKE_AUTH's do: a restored IKE SA has no other way to learn them.
     #[tokio::test]
@@ -4218,9 +4276,10 @@ mod tests {
         assert_eq!(loaded.dns, office_mode.dns);
         assert_eq!(loaded.domains, office_mode.domains);
 
-        // the IKE SA is usable again, but carries no child SA
+        // the IKE SA is usable again, and names the child SA to rekey, without its keys
         assert!(restored.session.is_keyed());
-        assert_eq!(restored.session.esp_in().spi, 0);
+        assert_eq!(restored.session.esp_in().spi, service.session.esp_in().spi);
+        assert!(restored.session.esp_in().sk_e.is_empty());
     }
 
     #[tokio::test]

@@ -388,6 +388,9 @@ struct Ikev2SessionStore {
     // a peer's rekey makes us the responder of the new IKE SA; earlier blobs never had one
     #[serde(default)]
     session_type: SessionType,
+    // inbound and outbound: enough to rekey the child SA on resume, the keys never leave memory
+    #[serde(default)]
+    child_sa_spis: Option<(u32, u32)>,
 }
 
 struct Ikev2SessionImpl {
@@ -997,6 +1000,16 @@ impl Ikev2SessionImpl {
         self.session_type = store.session_type;
         self.previous = None;
 
+        let (in_spi, out_spi) = store.child_sa_spis.unwrap_or_default();
+        self.esp_in = Arc::new(EspCryptMaterial {
+            spi: in_spi,
+            ..Default::default()
+        });
+        self.esp_out = Arc::new(EspCryptMaterial {
+            spi: out_spi,
+            ..Default::default()
+        });
+
         let initiator_keys = DirectionalKeys {
             sk_e: self.session_keys.sk_ei.clone(),
             sk_a: self.session_keys.sk_ai.clone(),
@@ -1036,6 +1049,7 @@ impl Ikev2SessionImpl {
             timestamp: self.timestamp,
             message_id: self.message_id,
             session_type: self.session_type,
+            child_sa_spis: (self.esp_in.spi != 0).then_some((self.esp_in.spi, self.esp_out.spi)),
         };
 
         Ok(rmp_serde::to_vec(&store)?)
@@ -1851,6 +1865,35 @@ mod tests {
                 ))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_save_load_keeps_child_sa_spis_only() {
+        let session = authenticated();
+
+        let saved = session.save(&office_mode()).unwrap();
+        let loaded = test_session(SessionType::Initiator);
+        loaded.load(&saved).unwrap();
+        assert_eq!(loaded.esp_in().spi, 0);
+
+        session
+            .init_from_child_sa(Ikev2EspProposal {
+                spi_i: 0x74940b66,
+                spi_r: 0x6d7636f8,
+                encryption: EncryptionAlgorithm::AesCbc,
+                key_len: 32,
+                integrity: IntegrityAlgorithm::HmacSha256_128,
+            })
+            .unwrap();
+
+        let saved = session.save(&office_mode()).unwrap();
+        let loaded = test_session(SessionType::Initiator);
+        loaded.load(&saved).unwrap();
+
+        assert_eq!(loaded.esp_in().spi, session.esp_in().spi);
+        assert_eq!(loaded.esp_out().spi, session.esp_out().spi);
+        assert!(loaded.esp_in().sk_e.is_empty());
+        assert!(loaded.esp_out().sk_e.is_empty());
     }
 
     #[test]
