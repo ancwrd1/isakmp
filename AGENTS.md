@@ -79,7 +79,10 @@ shape rather than exposing the guard.
 
 `Ikev1Service` exposes the exchange one phase at a time (`do_sa_proposal`,
 `do_key_exchange`, `do_identity_protection`, `send_om_request`,
-`do_esp_proposal`). `Ikev2Service` cannot mirror it: IKE_AUTH absorbs auth, MFA,
+`do_esp_proposal`, plus `poll_request` for what the gateway sends on its own).
+IKEv1 has no response flag, so a reply is matched by exchange type and Message
+ID; anything else is set aside for `poll_request`. Our requests are
+retransmitted on UDP, but the replies to authentication factors are not. `Ikev2Service` cannot mirror it: IKE_AUTH absorbs auth, MFA,
 office mode and the child SA, so the API is `do_sa_init`, then `do_auth` driving
 a caller loop over `Ikev2Step::NeedsChallenge`, plus `rekey_child_sa`,
 `create_child_sa`, `renew_office_mode`, `poll_request`/`handle_request`.

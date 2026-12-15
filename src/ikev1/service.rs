@@ -1,4 +1,4 @@
-use std::{net::Ipv4Addr, time::Duration};
+use std::{collections::VecDeque, net::Ipv4Addr, time::Duration};
 
 use anyhow::Context;
 use byteorder::{BigEndian, ReadBytesExt};
@@ -6,7 +6,8 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use ipnet::Ipv4Net;
 use itertools::iproduct;
 use rand::random;
-use tracing::{debug, trace};
+use tokio::time::{Instant, error::Elapsed};
+use tracing::{debug, trace, warn};
 
 use crate::{
     certs::validate_peer_certificates,
@@ -19,6 +20,12 @@ use crate::{
 };
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+// Over UDP a lost datagram would otherwise fail the whole exchange. The backoff matches IKEv2's: starting at
+// one second, a request is sent four times in its 10 seconds before giving up.
+const RETRANSMIT_INITIAL: Duration = Duration::from_secs(1);
+const RETRANSMIT_MAX: Duration = Duration::from_secs(16);
+// Peer requests waiting for `poll_request`, held while an exchange of ours is outstanding.
+const MAX_PENDING_REQUESTS: usize = 16;
 
 fn get_attributes_payload(response: Ikev1Message) -> anyhow::Result<AttributesPayload> {
     response
@@ -31,10 +38,33 @@ fn get_attributes_payload(response: Ikev1Message) -> anyhow::Result<AttributesPa
         .context("No config payload in response!")
 }
 
+/// Which message answers an outstanding request. IKEv1 has no response flag, so a peer request arriving
+/// meanwhile is told apart by its exchange type and Message ID.
+#[derive(Debug, Clone, Copy)]
+enum Expected {
+    /// RFC 2408 §3.1: the responder answers with the request's own Message ID.
+    Reply(ExchangeType, u32),
+    /// Check Point drives the authentication transaction from the gateway side, so each of its steps
+    /// arrives as a Transaction of the gateway's choosing.
+    Transaction,
+}
+
+impl Expected {
+    fn matches(self, message: &Ikev1Message) -> bool {
+        match self {
+            Self::Reply(exchange_type, message_id) => {
+                message.exchange_type == exchange_type && message.message_id == message_id
+            }
+            Self::Transaction => message.exchange_type == ExchangeType::Transaction,
+        }
+    }
+}
+
 pub struct Ikev1Service {
     socket_timeout: Duration,
     transport: Box<dyn IsakmpTransport<Ikev1Message> + Send + Sync>,
     session: Ikev1Session,
+    pending: VecDeque<Ikev1Message>,
 }
 
 impl Ikev1Service {
@@ -46,11 +76,119 @@ impl Ikev1Service {
             socket_timeout: DEFAULT_TIMEOUT,
             transport,
             session,
+            pending: VecDeque::new(),
         })
     }
 
     pub fn session(&mut self) -> &mut Ikev1Session {
         &mut self.session
+    }
+
+    /// Sends a request and waits for its reply, sending it again whenever a backoff interval passes
+    /// without one on an unreliable transport.
+    async fn request(&mut self, message: &Ikev1Message, expected: Expected) -> anyhow::Result<Ikev1Message> {
+        self.exchange(message, expected, self.socket_timeout, true).await
+    }
+
+    async fn exchange(
+        &mut self,
+        message: &Ikev1Message,
+        expected: Expected,
+        timeout: Duration,
+        retransmit: bool,
+    ) -> anyhow::Result<Ikev1Message> {
+        if self.transport.is_reliable() {
+            // keeps TCPT's resend over a new connection when a stale one turns out to be reset
+            let reply = self.transport.send_receive(message, timeout).await?;
+            if expected.matches(&reply) {
+                return Ok(reply);
+            }
+            self.set_aside(reply);
+        } else if retransmit {
+            self.transport.send_request(message).await?;
+        } else {
+            self.transport.send(message).await?;
+        }
+
+        self.receive_expected(expected, timeout, retransmit).await
+    }
+
+    /// Receives the message `expected` within `timeout`, setting aside the peer requests that arrive first
+    /// for `poll_request`.
+    async fn receive_expected(
+        &mut self,
+        expected: Expected,
+        timeout: Duration,
+        retransmit: bool,
+    ) -> anyhow::Result<Ikev1Message> {
+        if let Some(index) = self.pending.iter().position(|m| expected.matches(m))
+            && let Some(message) = self.pending.remove(index)
+        {
+            return Ok(message);
+        }
+
+        let retransmit = retransmit && !self.transport.is_reliable();
+        let deadline = Instant::now() + timeout;
+        let mut interval = RETRANSMIT_INITIAL;
+        let mut next_retransmit = Instant::now() + interval;
+        let mut retransmissions = 0;
+
+        loop {
+            let wait = if retransmit {
+                deadline.min(next_retransmit)
+            } else {
+                deadline
+            };
+
+            match self
+                .transport
+                .receive(wait.saturating_duration_since(Instant::now()))
+                .await
+            {
+                Ok(message) if expected.matches(&message) => return Ok(message),
+                Ok(message) => self.set_aside(message),
+                Err(e) if retransmit && e.is::<Elapsed>() && Instant::now() < deadline => {
+                    retransmissions += 1;
+                    debug!("No response in {:?}, retransmission {}", interval, retransmissions);
+                    self.transport.retransmit().await?;
+                    interval = (interval * 2).min(RETRANSMIT_MAX);
+                    next_retransmit = Instant::now() + interval;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn set_aside(&mut self, message: Ikev1Message) {
+        debug!(
+            "Setting aside a peer {:?} message {:08x}",
+            message.exchange_type, message.message_id
+        );
+
+        if self.pending.len() >= MAX_PENDING_REQUESTS
+            && let Some(dropped) = self.pending.pop_front()
+        {
+            warn!(
+                "Too many pending peer messages, dropping {:?} message {:08x}",
+                dropped.exchange_type, dropped.message_id
+            );
+        }
+        self.pending.push_back(message);
+    }
+
+    /// Returns a message the peer sent on its own, such as a Delete or a quick mode of its own, or `None`
+    /// when none arrives in `timeout`. Over UDP these share the socket with the replies to our requests.
+    pub async fn poll_request(&mut self, timeout: Duration) -> anyhow::Result<Option<Ikev1Message>> {
+        if let Some(message) = self.pending.pop_front() {
+            return Ok(Some(message));
+        }
+
+        match self.transport.receive(timeout).await {
+            Ok(message) => Ok(Some(message)),
+            // nothing to read is the normal case, not a failure
+            Err(e) if e.is::<Elapsed>() => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn build_ike_sa(&self, lifetime: Duration) -> anyhow::Result<Ikev1Message> {
@@ -545,7 +683,9 @@ impl Ikev1Service {
     pub async fn send_sa_proposal(&mut self, message: Ikev1Message) -> anyhow::Result<(SaProposal, Ikev1Message)> {
         let sa_bytes = message.payloads[0].to_bytes();
 
-        let response = self.transport.send_receive(&message, self.socket_timeout).await?;
+        let response = self
+            .request(&message, Expected::Reply(message.exchange_type, message.message_id))
+            .await?;
 
         let attributes = response
             .payloads
@@ -647,7 +787,9 @@ impl Ikev1Service {
 
         let request = self.build_ke(local_ip, gateway_ip)?;
 
-        let response = self.transport.send_receive(&request, self.socket_timeout).await?;
+        let response = self
+            .request(&request, Expected::Reply(request.exchange_type, request.message_id))
+            .await?;
 
         let public_key_r = response
             .payloads
@@ -682,7 +824,9 @@ impl Ikev1Service {
     }
 
     async fn get_auth_attributes(&mut self) -> anyhow::Result<(AttributesPayload, u32)> {
-        let attr_response = self.transport.receive(self.socket_timeout).await?;
+        let attr_response = self
+            .receive_expected(Expected::Transaction, self.socket_timeout, false)
+            .await?;
 
         let message_id = attr_response.message_id;
 
@@ -699,7 +843,9 @@ impl Ikev1Service {
 
         let request = self.build_id_protection(&identity_request)?;
 
-        let response = self.transport.send_receive(&request, self.socket_timeout).await?;
+        let response = self
+            .request(&request, Expected::Reply(request.exchange_type, request.message_id))
+            .await?;
 
         let signature = response.payloads.iter().find_map(|payload| match payload {
             Payload::Signature(data) => Some(data.data.clone()),
@@ -781,9 +927,15 @@ impl Ikev1Service {
         message: Ikev1Message,
         timeout: Option<Duration>,
     ) -> anyhow::Result<(AttributesPayload, u32)> {
+        // Not retransmitted: how the gateway treats a repeated factor, e.g. an OTP already spent, while it
+        // waits for the user to approve the login has not been observed.
         let response = self
-            .transport
-            .send_receive(&message, timeout.unwrap_or(self.socket_timeout))
+            .exchange(
+                &message,
+                Expected::Transaction,
+                timeout.unwrap_or(self.socket_timeout),
+                false,
+            )
             .await?;
         let message_id = response.message_id;
         debug!("Message ID: {:08x}", message_id);
@@ -812,7 +964,8 @@ impl Ikev1Service {
         debug!("Begin sending OM request");
 
         let request = self.build_om_cfg(address, mac)?;
-        let response = self.transport.send_receive(&request, self.socket_timeout).await?;
+        // matched by exchange type only, as over TCPT: the reply's Message ID has not been checked
+        let response = self.request(&request, Expected::Transaction).await?;
 
         debug!("End sending OM request");
 
@@ -831,7 +984,9 @@ impl Ikev1Service {
 
         let request = self.build_esp_sa(spi_i, &nonce_i, ipaddr, lifetime)?;
 
-        let response = self.transport.send_receive(&request, self.socket_timeout).await?;
+        let response = self
+            .request(&request, Expected::Reply(ExchangeType::Quick, request.message_id))
+            .await?;
 
         let nonce_r = response
             .payloads
@@ -920,7 +1075,14 @@ impl Ikev1Service {
         };
 
         self.transport.send(&hash_msg).await?;
-        self.transport.disconnect();
+
+        // TCPT carries one exchange per connection; over UDP the peer's own requests arrive on the
+        // socket at any time, so its NAT mapping is kept open instead.
+        if self.transport.is_reliable() {
+            self.transport.disconnect();
+        } else {
+            self.transport.enable_keepalive();
+        }
 
         let proposal = EspProposal {
             spi_i,
@@ -962,5 +1124,213 @@ impl Ikev1Service {
         self.transport.disconnect();
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::{model::Identity, session::SessionType};
+
+    #[derive(Clone, Default)]
+    struct Script {
+        // `None` is a datagram lost on the way, found missing once the full wait has passed
+        arrivals: Arc<Mutex<VecDeque<Option<Ikev1Message>>>>,
+        sent: Arc<Mutex<Vec<Ikev1Message>>>,
+        retransmissions: Arc<Mutex<usize>>,
+    }
+
+    impl Script {
+        fn new(arrivals: impl IntoIterator<Item = Option<Ikev1Message>>) -> Self {
+            let script = Self::default();
+            script.arrivals.lock().unwrap().extend(arrivals);
+            script
+        }
+
+        fn retransmissions(&self) -> usize {
+            *self.retransmissions.lock().unwrap()
+        }
+    }
+
+    struct ScriptedTransport {
+        script: Script,
+        reliable: bool,
+    }
+
+    #[async_trait]
+    impl IsakmpTransport<Ikev1Message> for ScriptedTransport {
+        async fn send(&mut self, message: &Ikev1Message) -> anyhow::Result<()> {
+            self.script.sent.lock().unwrap().push(message.clone());
+            Ok(())
+        }
+
+        async fn receive(&mut self, timeout: Duration) -> anyhow::Result<Ikev1Message> {
+            let arrival = self.script.arrivals.lock().unwrap().pop_front();
+            match arrival {
+                Some(Some(message)) => Ok(message),
+                _ => Ok(tokio::time::timeout(timeout, std::future::pending()).await?),
+            }
+        }
+
+        async fn retransmit(&mut self) -> anyhow::Result<()> {
+            *self.script.retransmissions.lock().unwrap() += 1;
+            Ok(())
+        }
+
+        fn is_reliable(&self) -> bool {
+            self.reliable
+        }
+
+        fn disconnect(&mut self) {}
+    }
+
+    fn service(script: &Script, reliable: bool) -> Ikev1Service {
+        let session = Ikev1Session::new(Identity::None, SessionType::Initiator).unwrap();
+        let transport = ScriptedTransport {
+            script: script.clone(),
+            reliable,
+        };
+        Ikev1Service::new(Box::new(transport), session).unwrap()
+    }
+
+    fn message(exchange_type: ExchangeType, message_id: u32) -> Ikev1Message {
+        Ikev1Message {
+            initiator_spi: 1,
+            responder_spi: 2,
+            version: IKEV1_VERSION,
+            exchange_type,
+            flags: IsakmpFlags::empty(),
+            message_id,
+            payloads: Vec::new(),
+        }
+    }
+
+    const QM: Expected = Expected::Reply(ExchangeType::Quick, 7);
+
+    #[tokio::test(start_paused = true)]
+    async fn test_request_retransmits_until_answered() {
+        let script = Script::new([None, None, Some(message(ExchangeType::Quick, 7))]);
+        let mut service = service(&script, false);
+        let started = Instant::now();
+
+        let reply = service.request(&message(ExchangeType::Quick, 7), QM).await.unwrap();
+
+        assert_eq!(reply.message_id, 7);
+        assert_eq!(script.sent.lock().unwrap().len(), 1);
+        assert_eq!(script.retransmissions(), 2);
+        // the backoff doubles from one second: 1 + 2
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_request_times_out_when_nothing_comes_back() {
+        let script = Script::default();
+        let mut service = service(&script, false);
+        let started = Instant::now();
+
+        let error = service.request(&message(ExchangeType::Quick, 7), QM).await.unwrap_err();
+
+        assert!(error.is::<Elapsed>());
+        assert_eq!(script.retransmissions(), 3);
+        assert_eq!(started.elapsed(), DEFAULT_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_reliable_transport_is_not_retransmitted() {
+        let script = Script::default();
+        let mut service = service(&script, true);
+
+        let error = service.request(&message(ExchangeType::Quick, 7), QM).await.unwrap_err();
+
+        assert!(error.is::<Elapsed>());
+        assert_eq!(script.retransmissions(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_factor_reply_is_not_retransmitted() {
+        let script = Script::new([None, None, Some(message(ExchangeType::Transaction, 9))]);
+        let mut service = service(&script, false);
+
+        let error = service
+            .receive_expected(Expected::Transaction, DEFAULT_TIMEOUT, false)
+            .await
+            .unwrap_err();
+
+        assert!(error.is::<Elapsed>());
+        assert_eq!(script.retransmissions(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_peer_requests_are_set_aside_for_poll() {
+        let script = Script::new([
+            Some(message(ExchangeType::Informational, 3)),
+            Some(message(ExchangeType::Quick, 5)),
+            Some(message(ExchangeType::Quick, 7)),
+        ]);
+        let mut service = service(&script, false);
+
+        let reply = service.request(&message(ExchangeType::Quick, 7), QM).await.unwrap();
+        assert_eq!(reply.message_id, 7);
+
+        for (exchange_type, message_id) in [(ExchangeType::Informational, 3), (ExchangeType::Quick, 5)] {
+            let request = service.poll_request(Duration::ZERO).await.unwrap().unwrap();
+            assert_eq!((request.exchange_type, request.message_id), (exchange_type, message_id));
+        }
+        assert!(service.poll_request(Duration::from_secs(1)).await.unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_set_aside_message_answers_a_later_wait() {
+        let script = Script::new([
+            Some(message(ExchangeType::Transaction, 9)),
+            Some(message(ExchangeType::IdentityProtection, 0)),
+        ]);
+        let mut service = service(&script, false);
+
+        let reply = service
+            .request(
+                &message(ExchangeType::IdentityProtection, 0),
+                Expected::Reply(ExchangeType::IdentityProtection, 0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.exchange_type, ExchangeType::IdentityProtection);
+
+        let attributes = service
+            .receive_expected(Expected::Transaction, DEFAULT_TIMEOUT, false)
+            .await
+            .unwrap();
+        assert_eq!(attributes.message_id, 9);
+        assert!(service.pending.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_reliable_transport_sets_aside_peer_requests() {
+        let script = Script::new([
+            Some(message(ExchangeType::Informational, 3)),
+            Some(message(ExchangeType::Quick, 7)),
+        ]);
+        let mut service = service(&script, true);
+
+        let reply = service.request(&message(ExchangeType::Quick, 7), QM).await.unwrap();
+
+        assert_eq!(reply.message_id, 7);
+        assert_eq!(service.pending.front().map(|m| m.message_id), Some(3));
+    }
+
+    #[test]
+    fn test_pending_messages_are_bounded() {
+        let mut service = service(&Script::default(), false);
+
+        for message_id in 0..MAX_PENDING_REQUESTS as u32 + 2 {
+            service.set_aside(message(ExchangeType::Informational, message_id));
+        }
+
+        assert_eq!(service.pending.len(), MAX_PENDING_REQUESTS);
+        assert_eq!(service.pending.front().map(|m| m.message_id), Some(2));
     }
 }
