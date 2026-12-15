@@ -142,6 +142,13 @@ impl CryptSource {
             Self::Session(session) => session.crypt_for(initiator_spi, responder_spi),
         }
     }
+
+    fn knows_sa(&self, initiator_spi: u64, responder_spi: u64) -> bool {
+        match self {
+            Self::Fixed(_) => true,
+            Self::Session(session) => session.knows_sa(initiator_spi, responder_spi),
+        }
+    }
 }
 
 /// RFC 7383 §2.5: the SKF payload header carries Fragment Number and Total Fragments after the generic
@@ -546,6 +553,18 @@ impl IsakmpMessageCodec<Ikev2Message> for Ikev2Codec {
             "Decoding IKEv2 message: exchange={:?}, flags={:?}, id={}, len={}",
             exchange_type, flags, message_id, length
         );
+
+        // An SA we abandoned, e.g. on a failed session restore, may still have the peer retransmitting on
+        // the shared port; its messages cannot be opened with any keys we hold.
+        if matches!(next_payload, PayloadType::Encrypted | PayloadType::EncryptedFragment)
+            && !self.source.knows_sa(initiator_spi, responder_spi)
+        {
+            debug!(
+                "Discarding a message for unknown IKE SA {:016x}/{:016x}",
+                initiator_spi, responder_spi
+            );
+            return Ok(None);
+        }
 
         let payloads = if next_payload == PayloadType::Encrypted {
             // the SK payload is the only one at the top level, so its generic

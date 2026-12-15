@@ -226,6 +226,16 @@ impl Ikev2Session {
         self.inner().lifetime = lifetime;
     }
 
+    /// Whether these SPIs name the current IKE SA, or the one a rekey replaced.
+    pub fn knows_sa(&self, initiator_spi: u64, responder_spi: u64) -> bool {
+        let inner = self.inner();
+        (inner.initiator.spi == initiator_spi && inner.responder.spi == responder_spi)
+            || inner
+                .previous
+                .as_ref()
+                .is_some_and(|previous| previous.matches(initiator_spi, responder_spi))
+    }
+
     /// The SK payload keys for a message with these SPIs: those of the IKE SA a rekey replaced, while the
     /// peer has yet to delete it, otherwise the current ones.
     pub fn crypt_for(&self, initiator_spi: u64, responder_spi: u64) -> Option<Arc<Ikev2Crypt>> {
@@ -1930,6 +1940,11 @@ mod tests {
             .unwrap();
 
         let unkeyed = test_session(SessionType::Initiator);
+        assert!(unkeyed.new_codec().decode(&sk).unwrap().is_none());
+
+        let mut sk = BytesMut::from(sk.as_ref());
+        sk[0..8].copy_from_slice(&unkeyed.initiator_spi().to_be_bytes());
+        sk[8..16].copy_from_slice(&unkeyed.responder_spi().to_be_bytes());
         let err = unkeyed.new_codec().decode(&sk).unwrap_err().to_string();
         assert!(err.contains("before the SA is keyed"), "{err}");
     }
