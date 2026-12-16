@@ -425,8 +425,9 @@ impl fmt::Display for SaProposal {
     }
 }
 
-/// The child SA transforms a responder selected from our quick-mode proposal,
-/// with both ESP SPIs and nonces.
+/// The child SA transforms the quick mode responder selected, with both ESP SPIs and nonces.
+/// The `_i` and `_r` fields belong to the quick mode's initiator and responder, which is the peer
+/// when it rekeys on its own (`peer_initiated`).
 #[derive(Debug, Clone, Eq, PartialEq, Default)]
 pub struct EspProposal {
     pub spi_i: u32,
@@ -436,6 +437,7 @@ pub struct EspProposal {
     pub transform_id: TransformId,
     pub auth_alg: EspAuthAlgorithm,
     pub key_len: usize,
+    pub peer_initiated: bool,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Default)]

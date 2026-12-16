@@ -11,6 +11,7 @@ use tracing::{debug, trace, warn};
 
 use crate::{
     certs::validate_peer_certificates,
+    crypto::CipherType,
     ikev1::{message::Ikev1Message, model::*, payload::*, session::Ikev1Session},
     message::IKEV1_VERSION,
     model::DataAttribute,
@@ -36,6 +37,53 @@ fn get_attributes_payload(response: Ikev1Message) -> anyhow::Result<AttributesPa
             _ => None,
         })
         .context("No config payload in response!")
+}
+
+/// The ESP authentication algorithm and encryption key length of a quick mode transform.
+fn esp_transform_keys(
+    transform_id: TransformId,
+    attributes: &[DataAttribute],
+) -> anyhow::Result<(EspAuthAlgorithm, usize)> {
+    let short_attribute = |attribute_type: EspAttributeType| {
+        attributes.iter().find_map(|a| {
+            (a.attribute_type == attribute_type.into())
+                .then(|| a.as_short())
+                .flatten()
+        })
+    };
+
+    let auth_alg: EspAuthAlgorithm = short_attribute(EspAttributeType::AuthenticationAlgorithm)
+        .context("No ESP auth algorithm in transform!")?
+        .into();
+
+    let key_len = if transform_id == TransformId::EspAesCbc {
+        short_attribute(EspAttributeType::KeyLength).map_or(128, |k| k as usize) / 8
+    } else {
+        // 3DES key length
+        24
+    };
+
+    Ok((auth_alg, key_len))
+}
+
+/// Whether a transform the peer proposed is one we can run ESP with.
+fn is_supported_esp_transform(transform: &TransformPayload) -> bool {
+    let encap_supported = transform
+        .attributes
+        .iter()
+        .find(|a| a.attribute_type == EspAttributeType::EncapsulationMode.into())
+        .and_then(|a| a.as_short())
+        .is_none_or(|mode| {
+            matches!(
+                EspEncapMode::from(mode),
+                EspEncapMode::UdpTunnel | EspEncapMode::CheckpointEspInUdp
+            )
+        });
+
+    encap_supported
+        && esp_transform_keys(transform.transform_id, &transform.attributes).is_ok_and(|(auth_alg, key_len)| {
+            auth_alg.to_authentication().is_ok() && CipherType::new_for_esp(transform.transform_id, key_len).is_ok()
+        })
 }
 
 /// Which message answers an outstanding request. IKEv1 has no response flag, so a peer request arriving
@@ -648,6 +696,15 @@ impl Ikev1Service {
     }
 
     pub fn make_hash_from_payloads(&self, message_id: u32, payloads: &[&Payload]) -> anyhow::Result<Payload> {
+        Ok(Payload::Hash(BasicPayload::new(self.quick_hash(
+            message_id,
+            &[],
+            payloads,
+        )?)))
+    }
+
+    /// RFC 2409 §5.5: prf(SKEYID_a, M-ID | prefix | payloads), each payload with its generic header.
+    fn quick_hash(&self, message_id: u32, prefix: &[u8], payloads: &[&Payload]) -> anyhow::Result<Bytes> {
         let mut buf = BytesMut::new();
         for (i, payload) in payloads.iter().enumerate() {
             let data = payload.to_bytes();
@@ -659,12 +716,10 @@ impl Ikev1Service {
         }
         let data = buf.freeze();
 
-        let hash = self.session.prf(
+        self.session.prf(
             &self.session.session_keys().skeyid_a,
-            &[message_id.to_be_bytes().as_slice(), &data],
-        )?;
-
-        Ok(Payload::Hash(BasicPayload::new(hash)))
+            &[message_id.to_be_bytes().as_slice(), prefix, &data],
+        )
     }
 
     pub async fn do_sa_proposal(&mut self, lifetime: Duration) -> anyhow::Result<SaProposal> {
@@ -1032,36 +1087,9 @@ impl Ikev1Service {
             &[&[0], response.message_id.to_be_bytes().as_slice(), &nonce_i, &nonce_r],
         )?;
 
-        let auth_alg: EspAuthAlgorithm = attributes
-            .iter()
-            .find_map(|a| {
-                if a.attribute_type == EspAttributeType::AuthenticationAlgorithm.into() {
-                    a.as_short().map(Into::into)
-                } else {
-                    None
-                }
-            })
-            .context("No auth algorithm in response!")?;
+        let (auth_alg, key_len) = esp_transform_keys(transform_id, &attributes)?;
 
         debug!("Negotiated ESP auth algorithm: {:?}", auth_alg);
-
-        let key_len = if transform_id == TransformId::EspAesCbc {
-            attributes
-                .iter()
-                .find_map(|a| {
-                    if a.attribute_type == EspAttributeType::KeyLength.into() {
-                        a.as_short().map(|k| k as usize)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(128)
-                / 8
-        } else {
-            // 3DES key length
-            24
-        };
-
         debug!("Negotiated ESP key length: {}", key_len);
 
         let hash_msg = Ikev1Message {
@@ -1092,6 +1120,7 @@ impl Ikev1Service {
             transform_id,
             auth_alg,
             key_len,
+            peer_initiated: false,
         };
 
         self.session.init_from_qm(proposal)?;
@@ -1117,6 +1146,136 @@ impl Ikev1Service {
         Ok(attributes)
     }
 
+    /// Answers a quick mode the peer started to replace the child SA (RFC 2409 §5.5), returning the
+    /// attributes of the transform taken from its proposal.
+    pub async fn respond_esp_proposal(&mut self, request: Ikev1Message) -> anyhow::Result<Vec<DataAttribute>> {
+        anyhow::ensure!(
+            request.exchange_type == ExchangeType::Quick,
+            "Not a quick mode request: {:?}",
+            request.exchange_type
+        );
+
+        debug!("Begin responding to peer ESP SA proposal");
+
+        let message_id = request.message_id;
+        let mut payloads = request.payloads.into_iter();
+
+        let Some(Payload::Hash(hash_i)) = payloads.next() else {
+            anyhow::bail!("No hash payload in quick mode request!");
+        };
+
+        let payloads = payloads.collect::<Vec<_>>();
+        let expected_hash = self.quick_hash(message_id, &[], &payloads.iter().collect::<Vec<_>>())?;
+        anyhow::ensure!(expected_hash == hash_i.data, "Invalid hash in quick mode request!");
+
+        let mut sa = None;
+        let mut nonce_i = None;
+        let mut ids = Vec::new();
+
+        for payload in payloads {
+            match payload {
+                Payload::SecurityAssociation(payload) => sa = Some(payload),
+                Payload::Nonce(payload) => nonce_i = Some(payload.data),
+                Payload::Identification(payload) => ids.push(Payload::Identification(payload)),
+                Payload::KeyExchange(_) => anyhow::bail!("PFS in quick mode is not supported!"),
+                _ => {}
+            }
+        }
+
+        let sa = sa.context("No SA payload in quick mode request!")?;
+        let nonce_i = nonce_i.context("No nonce payload in quick mode request!")?;
+
+        let (proposal, transform) = sa
+            .payloads
+            .iter()
+            .filter_map(|p| match p {
+                Payload::Proposal(proposal) if proposal.protocol_id == ProtocolId::IpsecEsp => Some(proposal),
+                _ => None,
+            })
+            .find_map(|proposal| {
+                proposal
+                    .transforms
+                    .iter()
+                    .find(|t| is_supported_esp_transform(t))
+                    .map(|t| (proposal, t.clone()))
+            })
+            .context("No supported ESP transform in quick mode request!")?;
+
+        let spi_i = proposal.spi.clone().reader().read_u32::<BigEndian>()?;
+        let (auth_alg, key_len) = esp_transform_keys(transform.transform_id, &transform.attributes)?;
+
+        debug!(
+            "Peer quick mode: transform id: {:?}, auth algorithm: {:?}, key length: {}",
+            transform.transform_id, auth_alg, key_len
+        );
+
+        let spi_r: u32 = random();
+        let nonce_r = Bytes::copy_from_slice(&random::<[u8; 32]>());
+
+        let sa_payload = Payload::SecurityAssociation(SecurityAssociationPayload {
+            doi: sa.doi,
+            situation: sa.situation.clone(),
+            payloads: vec![Payload::Proposal(ProposalPayload {
+                proposal_num: proposal.proposal_num,
+                protocol_id: ProtocolId::IpsecEsp,
+                spi: Bytes::copy_from_slice(&spi_r.to_be_bytes()),
+                transforms: vec![transform.clone()],
+            })],
+        });
+
+        let mut reply_payloads = vec![sa_payload, Payload::Nonce(BasicPayload::new(nonce_r.clone()))];
+        reply_payloads.extend(ids);
+
+        let hash_r = self.quick_hash(message_id, &nonce_i, &reply_payloads.iter().collect::<Vec<_>>())?;
+        reply_payloads.insert(0, Payload::Hash(BasicPayload::new(hash_r)));
+
+        let reply = Ikev1Message {
+            initiator_spi: self.session.initiator_spi(),
+            responder_spi: self.session.responder_spi(),
+            version: IKEV1_VERSION,
+            exchange_type: ExchangeType::Quick,
+            flags: IsakmpFlags::ENCRYPTION,
+            message_id,
+            payloads: reply_payloads,
+        };
+
+        // our reply is resent until the peer's HASH(3) arrives, as the peer's retransmitted
+        // requests are discarded as duplicates
+        let confirmation = self
+            .request(&reply, Expected::Reply(ExchangeType::Quick, message_id))
+            .await?;
+
+        let hash_3 = confirmation
+            .payloads
+            .iter()
+            .find_map(|p| match p {
+                Payload::Hash(payload) => Some(payload.data.clone()),
+                _ => None,
+            })
+            .context("No hash payload in quick mode confirmation!")?;
+
+        let expected_hash = self.session.prf(
+            self.session.session_keys().skeyid_a.as_ref(),
+            &[&[0], message_id.to_be_bytes().as_slice(), &nonce_i, &nonce_r],
+        )?;
+        anyhow::ensure!(expected_hash == hash_3, "Invalid hash in quick mode confirmation!");
+
+        self.session.init_from_qm(EspProposal {
+            spi_i,
+            nonce_i,
+            spi_r,
+            nonce_r,
+            transform_id: transform.transform_id,
+            auth_alg,
+            key_len,
+            peer_initiated: true,
+        })?;
+
+        debug!("End responding to peer ESP SA proposal");
+
+        Ok(transform.attributes)
+    }
+
     pub async fn delete_sa(&mut self) -> anyhow::Result<()> {
         let request = self.build_delete_sa()?;
 
@@ -1134,7 +1293,13 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
-    use crate::{model::Identity, session::SessionType};
+    use crate::{
+        crypto::{Crypto, DigestType, GroupType},
+        model::Identity,
+        session::SessionType,
+    };
+
+    type PeerFn = Box<dyn Fn(&Ikev1Message) -> Option<Ikev1Message> + Send + Sync>;
 
     #[derive(Clone, Default)]
     struct Script {
@@ -1142,6 +1307,8 @@ mod tests {
         arrivals: Arc<Mutex<VecDeque<Option<Ikev1Message>>>>,
         sent: Arc<Mutex<Vec<Ikev1Message>>>,
         retransmissions: Arc<Mutex<usize>>,
+        // answers a sent message, for replies that depend on what we sent
+        peer: Arc<Mutex<Option<PeerFn>>>,
     }
 
     impl Script {
@@ -1165,6 +1332,10 @@ mod tests {
     impl IsakmpTransport<Ikev1Message> for ScriptedTransport {
         async fn send(&mut self, message: &Ikev1Message) -> anyhow::Result<()> {
             self.script.sent.lock().unwrap().push(message.clone());
+            let reply = self.script.peer.lock().unwrap().as_ref().and_then(|peer| peer(message));
+            if let Some(reply) = reply {
+                self.script.arrivals.lock().unwrap().push_back(Some(reply));
+            }
             Ok(())
         }
 
@@ -1332,5 +1503,189 @@ mod tests {
 
         assert_eq!(service.pending.len(), MAX_PENDING_REQUESTS);
         assert_eq!(service.pending.front().map(|m| m.message_id), Some(2));
+    }
+
+    const PEER_ESP_SPI: u32 = 0xaabbccdd;
+    const PEER_NONCE: [u8; 32] = [0x11; 32];
+
+    fn keyed_service(script: &Script) -> Ikev1Service {
+        let service = service(script, false);
+
+        service
+            .session
+            .init_from_sa(SaProposal {
+                initiator_spi: service.session.initiator_spi(),
+                responder_spi: 0x1122334455667788,
+                sa_bytes: Bytes::from_static(b"sa bytes"),
+                hash_alg: IkeHashAlgorithm::Sha256,
+                enc_alg: IkeEncryptionAlgorithm::AesCbc,
+                key_len: 32,
+                group: IkeGroupDescription::Oakley2,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let peer = Crypto::with_parameters(DigestType::Sha256, CipherType::Aes256Cbc, GroupType::Oakley2).unwrap();
+        service
+            .session
+            .init_from_ke(peer.public_key().unwrap(), Bytes::from_static(&[0x42; 32]))
+            .unwrap();
+
+        service
+    }
+
+    fn esp_transform(transform_num: u8, auth: EspAuthAlgorithm) -> TransformPayload {
+        TransformPayload {
+            transform_num,
+            transform_id: TransformId::EspAesCbc,
+            attributes: vec![
+                DataAttribute::short(EspAttributeType::LifeType.into(), LifeType::Seconds.into()),
+                DataAttribute::long(
+                    EspAttributeType::LifeDuration.into(),
+                    Bytes::copy_from_slice(&3600u32.to_be_bytes()),
+                ),
+                DataAttribute::short(EspAttributeType::AuthenticationAlgorithm.into(), auth.into()),
+                DataAttribute::short(
+                    EspAttributeType::EncapsulationMode.into(),
+                    EspEncapMode::UdpTunnel.into(),
+                ),
+                DataAttribute::short(EspAttributeType::KeyLength.into(), 256),
+            ],
+        }
+    }
+
+    fn peer_quick_mode(service: &Ikev1Service, message_id: u32) -> Ikev1Message {
+        let payloads = vec![
+            Payload::SecurityAssociation(SecurityAssociationPayload {
+                doi: 1,
+                situation: None,
+                payloads: vec![Payload::Proposal(ProposalPayload {
+                    proposal_num: 1,
+                    protocol_id: ProtocolId::IpsecEsp,
+                    spi: Bytes::copy_from_slice(&PEER_ESP_SPI.to_be_bytes()),
+                    transforms: vec![
+                        esp_transform(1, EspAuthAlgorithm::Other(250)),
+                        esp_transform(2, EspAuthAlgorithm::HmacSha256v2),
+                    ],
+                })],
+            }),
+            Payload::Nonce(BasicPayload::new(Bytes::from_static(&PEER_NONCE))),
+            Payload::Identification(IdentificationPayload {
+                id_type: IdentityType::Ipv4Subnet.into(),
+                protocol_id: 0,
+                port: 0,
+                data: Bytes::copy_from_slice(&0u64.to_be_bytes()),
+            }),
+            Payload::Identification(IdentificationPayload {
+                id_type: IdentityType::Ipv4Address.into(),
+                protocol_id: 0,
+                port: 0,
+                data: Bytes::from_static(&[10, 0, 0, 2]),
+            }),
+        ];
+
+        let hash = service
+            .make_hash_from_payloads(message_id, &payloads.iter().collect::<Vec<_>>())
+            .unwrap();
+
+        Ikev1Message {
+            exchange_type: ExchangeType::Quick,
+            flags: IsakmpFlags::ENCRYPTION,
+            payloads: [vec![hash], payloads].concat(),
+            ..message(ExchangeType::Quick, message_id)
+        }
+    }
+
+    fn reply_nonce(reply: &Ikev1Message) -> Bytes {
+        reply
+            .payloads
+            .iter()
+            .find_map(|p| match p {
+                Payload::Nonce(nonce) => Some(nonce.data.clone()),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    fn reply_spi(reply: &Ikev1Message) -> u32 {
+        reply
+            .payloads
+            .iter()
+            .find_map(|p| match p {
+                Payload::SecurityAssociation(sa) => sa.payloads.iter().find_map(|p| match p {
+                    Payload::Proposal(proposal) => proposal.spi.clone().reader().read_u32::<BigEndian>().ok(),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_respond_to_peer_quick_mode() {
+        let script = Script::default();
+        let mut service = keyed_service(&script);
+        let session = service.session.clone();
+
+        // the peer's HASH(3) covers our nonce, so it is computed from our reply
+        *script.peer.lock().unwrap() = Some(Box::new(move |reply: &Ikev1Message| {
+            let hash = session
+                .prf(
+                    &session.session_keys().skeyid_a,
+                    &[&[0], &reply.message_id.to_be_bytes(), &PEER_NONCE, &reply_nonce(reply)],
+                )
+                .unwrap();
+            Some(Ikev1Message {
+                payloads: vec![Payload::Hash(BasicPayload::new(hash))],
+                ..reply.clone()
+            })
+        }));
+
+        let request = peer_quick_mode(&service, 0x3c3c62df);
+        let attributes = service.respond_esp_proposal(request).await.unwrap();
+
+        assert_eq!(attributes, esp_transform(2, EspAuthAlgorithm::HmacSha256v2).attributes);
+
+        let reply = script.sent.lock().unwrap()[0].clone();
+        assert_eq!(reply.message_id, 0x3c3c62df);
+
+        let Payload::Hash(ref hash_2) = reply.payloads[0] else {
+            panic!("No HASH(2) in reply");
+        };
+        let expected = service
+            .quick_hash(0x3c3c62df, &PEER_NONCE, &reply.payloads[1..].iter().collect::<Vec<_>>())
+            .unwrap();
+        assert_eq!(hash_2.data, expected);
+        // the identities are echoed
+        assert_eq!(reply.payloads.len(), 5);
+
+        let spi_r = reply_spi(&reply);
+        let nonce_r = reply_nonce(&reply);
+        let esp_in = service.session.esp_in();
+        let esp_out = service.session.esp_out();
+        assert_eq!(esp_in.spi, spi_r);
+        assert_eq!(esp_out.spi, PEER_ESP_SPI);
+
+        // KEYMAT takes the nonces in quick mode order: the peer's first
+        let keymat = service
+            .session
+            .prf(
+                &service.session.session_keys().skeyid_d,
+                &[&[], &[3], &spi_r.to_be_bytes(), &PEER_NONCE, &nonce_r],
+            )
+            .unwrap();
+        assert_eq!(esp_in.sk_e, keymat[..32]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_peer_quick_mode_with_bad_hash_is_rejected() {
+        let script = Script::default();
+        let mut service = keyed_service(&script);
+
+        let mut request = peer_quick_mode(&service, 5);
+        request.payloads[0] = Payload::Hash(BasicPayload::new(Bytes::from_static(&[0; 32])));
+
+        assert!(service.respond_esp_proposal(request).await.is_err());
+        assert!(script.sent.lock().unwrap().is_empty());
     }
 }

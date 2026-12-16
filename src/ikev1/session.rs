@@ -220,14 +220,9 @@ impl Ikev1SessionImpl {
         })
     }
 
-    fn gen_esp_material(
-        &mut self,
-        spi: u32,
-        transform_id: TransformId,
-        auth_algorithm: EspAuthAlgorithm,
-        key_length: usize,
-    ) -> anyhow::Result<EspCryptMaterial> {
-        let keymat_len = key_length + auth_algorithm.key_len();
+    fn gen_esp_material(&mut self, spi: u32, proposal: &EspProposal) -> anyhow::Result<EspCryptMaterial> {
+        let key_length = proposal.key_len;
+        let keymat_len = key_length + proposal.auth_alg.key_len();
 
         let mut data = Vec::new();
         let mut seed = Bytes::new();
@@ -238,8 +233,8 @@ impl Ikev1SessionImpl {
                     seed.as_ref(),
                     &[3],
                     spi.to_be_bytes().as_slice(),
-                    &self.initiator.esp_nonce,
-                    &self.responder.esp_nonce,
+                    &proposal.nonce_i,
+                    &proposal.nonce_r,
                 ],
             )?;
             data.extend(&seed);
@@ -252,8 +247,8 @@ impl Ikev1SessionImpl {
             spi,
             sk_e,
             sk_a,
-            cipher: CipherType::new_for_esp(transform_id, key_length)?,
-            auth: Some(auth_algorithm.to_authentication()?),
+            cipher: CipherType::new_for_esp(proposal.transform_id, key_length)?,
+            auth: Some(proposal.auth_alg.to_authentication()?),
         })
     }
 
@@ -420,30 +415,26 @@ impl Ikev1SessionImpl {
     }
 
     fn init_from_qm(&mut self, proposal: EspProposal) -> anyhow::Result<()> {
+        let (local_spi, local_nonce, peer_spi, peer_nonce) = if proposal.peer_initiated {
+            (proposal.spi_r, &proposal.nonce_r, proposal.spi_i, &proposal.nonce_i)
+        } else {
+            (proposal.spi_i, &proposal.nonce_i, proposal.spi_r, &proposal.nonce_r)
+        };
+
         self.initiator = Arc::new(EndpointData {
-            esp_spi: proposal.spi_i,
-            esp_nonce: proposal.nonce_i,
+            esp_spi: local_spi,
+            esp_nonce: local_nonce.clone(),
             ..(*self.initiator).clone()
         });
 
         self.responder = Arc::new(EndpointData {
-            esp_spi: proposal.spi_r,
-            esp_nonce: proposal.nonce_r,
+            esp_spi: peer_spi,
+            esp_nonce: peer_nonce.clone(),
             ..(*self.responder).clone()
         });
 
-        self.esp_in = Arc::new(self.gen_esp_material(
-            self.initiator.esp_spi,
-            proposal.transform_id,
-            proposal.auth_alg,
-            proposal.key_len,
-        )?);
-        self.esp_out = Arc::new(self.gen_esp_material(
-            self.responder.esp_spi,
-            proposal.transform_id,
-            proposal.auth_alg,
-            proposal.key_len,
-        )?);
+        self.esp_in = Arc::new(self.gen_esp_material(local_spi, &proposal)?);
+        self.esp_out = Arc::new(self.gen_esp_material(peer_spi, &proposal)?);
 
         Ok(())
     }
@@ -648,6 +639,7 @@ mod tests {
                 transform_id: TransformId::EspAesCbc,
                 auth_alg: EspAuthAlgorithm::HmacSha256v2,
                 key_len: 32,
+                peer_initiated: false,
             })
             .unwrap();
 
