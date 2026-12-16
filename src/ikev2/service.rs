@@ -56,9 +56,9 @@ impl std::error::Error for ExchangeRejected {}
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 // RFC 7296 §2.1: the initiator retransmits with an exponential backoff until the exchange times out. Starting
-// at one second, a request is sent four times in its 10 seconds before giving up. IKE_SA_INIT and the IKE_AUTH
-// requests that carry no user factor retransmit; an EAP answer does not: how the gateway treats a retransmitted
-// IKE_AUTH while it holds the response for an MFA approval has not been observed.
+// at one second, a request is sent four times in its 10 seconds before giving up. Every request retransmits but
+// an EAP answer: how the gateway treats a retransmitted IKE_AUTH while it holds the response for an MFA approval
+// has not been observed, and a spent one-time password must not be offered twice.
 const RETRANSMIT_INITIAL: Duration = Duration::from_secs(1);
 const RETRANSMIT_MAX: Duration = Duration::from_secs(16);
 
@@ -1099,9 +1099,7 @@ impl Ikev2Service {
             }),
         ]);
 
-        let response = self
-            .exchange(ExchangeType::CreateChildSa, payloads, None, false)
-            .await?;
+        let response = self.exchange(ExchangeType::CreateChildSa, payloads, None, true).await?;
 
         let proposal = Self::parse_esp_proposal(&response, spi)?;
         let peer_nonce = Self::nonce_of(&response)?;
@@ -1135,8 +1133,7 @@ impl Ikev2Service {
             spis: vec![Bytes::copy_from_slice(&spi.to_be_bytes())],
         })];
 
-        self.exchange(ExchangeType::Informational, payloads, None, false)
-            .await?;
+        self.exchange(ExchangeType::Informational, payloads, None, true).await?;
 
         Ok(())
     }
@@ -1150,8 +1147,7 @@ impl Ikev2Service {
             spis: Vec::new(),
         })];
 
-        self.exchange(ExchangeType::Informational, payloads, None, false)
-            .await?;
+        self.exchange(ExchangeType::Informational, payloads, None, true).await?;
 
         Ok(())
     }
@@ -1177,9 +1173,7 @@ impl Ikev2Service {
 
         let payloads = vec![Payload::Configuration(Self::build_config_request(Some(address), false))];
 
-        let response = self
-            .exchange(ExchangeType::Informational, payloads, None, false)
-            .await?;
+        let response = self.exchange(ExchangeType::Informational, payloads, None, true).await?;
 
         let lease = OfficeModeLease {
             address: Self::config_address(&response, ConfigurationAttributeType::InternalIp4Address)
@@ -3612,9 +3606,22 @@ mod tests {
     /// sitting where a rekey would find it.
     async fn service_with_child_sa() -> (Ikev2Service, Script) {
         let (mut service, script) = authenticated_service().await;
+        establish_child_sa(&mut service, &script).await;
+        (service, script)
+    }
 
+    /// A [`service_with_child_sa`] over a [`LossyTransport`] that loses the `losses` responses following
+    /// the last IKE_AUTH's.
+    async fn lossy_service_with_child_sa(losses: usize) -> (Ikev2Service, Script, Arc<Mutex<usize>>) {
+        let (mut service, script, retransmissions) = lossy_authenticated_service(3, losses).await;
+        establish_child_sa(&mut service, &script).await;
+        (service, script, retransmissions)
+    }
+
+    /// Runs IKE_AUTH to completion with one EAP-GTC round.
+    async fn establish_child_sa(service: &mut Ikev2Service, script: &Script) {
         script.push(ike_auth_response(
-            &service,
+            service,
             1,
             vec![
                 Payload::IdentificationResponder(responder_id()),
@@ -3626,13 +3633,73 @@ mod tests {
                 ),
             ],
         ));
-        script.push(ike_auth_response(&service, 2, vec![eap(EapCode::Success, None, b"")]));
-        script.push(ike_auth_response(&service, 3, final_payloads(&service)));
+        script.push(ike_auth_response(service, 2, vec![eap(EapCode::Success, None, b"")]));
+        script.push(ike_auth_response(service, 3, final_payloads(service)));
 
         service.do_auth(auth_request()).await.unwrap();
         service.step(Bytes::from_static(b"secret")).await.unwrap();
+    }
 
-        (service, script)
+    fn child_sa_payloads() -> Vec<Payload> {
+        vec![
+            esp_proposal(0x1234_5678),
+            Payload::Nonce(BasicPayload::new(Bytes::from_static(&[0x5a; 32]))),
+            Payload::TrafficSelectorInitiator(TrafficSelectorPayload {
+                selectors: vec![TrafficSelector::any_ipv4()],
+            }),
+            Payload::TrafficSelectorResponder(TrafficSelectorPayload {
+                selectors: vec![TrafficSelector::any_ipv4()],
+            }),
+        ]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_create_child_sa_retransmits_until_answered() {
+        let (mut service, script, retransmissions) = lossy_service_with_child_sa(2).await;
+        let requests = script.requests().len();
+        let started = Instant::now();
+
+        script.push(child_sa_response(
+            &service,
+            ExchangeType::CreateChildSa,
+            4,
+            child_sa_payloads(),
+        ));
+
+        service.create_child_sa().await.unwrap();
+
+        assert_eq!(script.requests().len(), requests + 1);
+        assert_eq!(*retransmissions.lock().unwrap(), 2);
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_create_child_sa_times_out_when_nothing_comes_back() {
+        let (mut service, _, retransmissions) = lossy_service_with_child_sa(usize::MAX).await;
+        let started = Instant::now();
+
+        let error = service.create_child_sa().await.unwrap_err();
+
+        assert!(error.is::<Elapsed>());
+        assert_eq!(*retransmissions.lock().unwrap(), 3);
+        assert_eq!(started.elapsed(), DEFAULT_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_informational_retransmits_until_answered() {
+        let (mut service, script, retransmissions) = lossy_service_with_child_sa(1).await;
+        let started = Instant::now();
+
+        script.push(child_sa_response(&service, ExchangeType::Informational, 4, Vec::new()));
+
+        service.delete_ike_sa().await.unwrap();
+
+        assert_eq!(
+            script.requests().last().unwrap().exchange_type,
+            ExchangeType::Informational
+        );
+        assert_eq!(*retransmissions.lock().unwrap(), 1);
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
     }
 
     fn child_sa_response(
