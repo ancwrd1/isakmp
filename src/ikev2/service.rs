@@ -56,9 +56,9 @@ impl std::error::Error for ExchangeRejected {}
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 // RFC 7296 §2.1: the initiator retransmits with an exponential backoff until the exchange times out. Starting
-// at one second, IKE_SA_INIT is sent four times in its 10 seconds before giving up. Only IKE_SA_INIT
-// retransmits so far: how the gateway treats a retransmitted IKE_AUTH while it holds the response for an MFA
-// approval has not been observed.
+// at one second, a request is sent four times in its 10 seconds before giving up. IKE_SA_INIT and the IKE_AUTH
+// requests that carry no user factor retransmit; an EAP answer does not: how the gateway treats a retransmitted
+// IKE_AUTH while it holds the response for an MFA approval has not been observed.
 const RETRANSMIT_INITIAL: Duration = Duration::from_secs(1);
 const RETRANSMIT_MAX: Duration = Duration::from_secs(16);
 
@@ -274,7 +274,8 @@ impl Ikev2Service {
 
             let request = self.build_sa_init(local, gateway, cookie.as_ref());
             self.transport.send_request(&request).await?;
-            let response = self.receive_response(self.socket_timeout).await?;
+            let mut retransmission = Retransmission::new(self.socket_timeout, !self.transport.is_reliable());
+            let response = self.receive_response(&mut retransmission).await?;
 
             // A responder under load answers with a cookie instead of an SA and expects the same request back with the cookie attached.
             if cookie.is_none()
@@ -574,6 +575,26 @@ enum ClientAuth {
     User(Arc<dyn ClientCertificate + Send + Sync>),
 }
 
+/// The backoff of one outstanding request: when it is given up, and when it is next sent again, if at all.
+struct Retransmission {
+    deadline: Instant,
+    interval: Duration,
+    next: Option<Instant>,
+    count: usize,
+}
+
+impl Retransmission {
+    fn new(timeout: Duration, enabled: bool) -> Self {
+        let now = Instant::now();
+        Self {
+            deadline: now + timeout,
+            interval: RETRANSMIT_INITIAL,
+            next: enabled.then(|| now + RETRANSMIT_INITIAL),
+            count: 0,
+        }
+    }
+}
+
 impl Ikev2Service {
     pub async fn do_auth(&mut self, request: Ikev2AuthRequest) -> anyhow::Result<Ikev2Step> {
         debug!("Begin IKE_AUTH");
@@ -624,7 +645,7 @@ impl Ikev2Service {
             Bytes::from(request.auth_blob.into_bytes()),
         )?;
 
-        let response = self.exchange(ExchangeType::IkeAuth, payloads, None).await?;
+        let response = self.exchange(ExchangeType::IkeAuth, payloads, None, true).await?;
 
         // A gateway that refuses the user outright answers with EAP Failure alone, without IDr or AUTH.
         if Self::is_eap_failure(&response) {
@@ -668,6 +689,7 @@ impl Ikev2Service {
                 ExchangeType::IkeAuth,
                 vec![Payload::IdentificationInitiator(user_id)],
                 None,
+                true,
             )
             .await?;
 
@@ -798,6 +820,7 @@ impl Ikev2Service {
                     EapMessage::response(&pending, answer).to_bytes(),
                 ))],
                 Some(AUTH_TIMEOUT),
+                false,
             )
             .await?;
 
@@ -849,7 +872,7 @@ impl Ikev2Service {
         let auth = self.session.auth_i(&id_i.to_bytes())?;
 
         let response = self
-            .exchange(ExchangeType::IkeAuth, vec![Payload::Authentication(auth)], None)
+            .exchange(ExchangeType::IkeAuth, vec![Payload::Authentication(auth)], None, true)
             .await?;
 
         self.finish(response, auth_log).map(Box::new).map(Ikev2Step::Done)
@@ -912,11 +935,15 @@ impl Ikev2Service {
         Ok(result)
     }
 
+    /// Sends a request and waits for its response, sending it again on a backoff when `retransmit` is set
+    /// and the transport can lose it (RFC 7296 §2.1). The responder answers a retransmission from the
+    /// response it keeps for the Message ID, so a late duplicate is ignored like any stale response.
     async fn exchange(
         &mut self,
         exchange_type: ExchangeType,
         payloads: Vec<Payload>,
         timeout: Option<Duration>,
+        retransmit: bool,
     ) -> anyhow::Result<Ikev2Message> {
         let message_id = self.message_id;
 
@@ -933,10 +960,15 @@ impl Ikev2Service {
             payloads,
         };
 
-        self.transport.send(&request).await?;
+        self.transport.send_request(&request).await?;
+
+        let mut retransmission = Retransmission::new(
+            timeout.unwrap_or(self.socket_timeout),
+            retransmit && !self.transport.is_reliable(),
+        );
 
         let response = loop {
-            let response = self.transport.receive(timeout.unwrap_or(self.socket_timeout)).await?;
+            let response = self.receive_response(&mut retransmission).await?;
 
             if response.exchange_type == ExchangeType::Informational && !response.is_response() {
                 debug!("Acknowledging a responder-initiated INFORMATIONAL");
@@ -974,29 +1006,34 @@ impl Ikev2Service {
         Ok(response)
     }
 
-    /// Receives the next message within `timeout`, sending the outstanding request again whenever a backoff
-    /// interval passes without one: a single lost datagram would otherwise fail the whole exchange.
-    async fn receive_response(&mut self, timeout: Duration) -> anyhow::Result<Ikev2Message> {
-        if self.transport.is_reliable() {
-            return self.transport.receive(timeout).await;
-        }
-
-        let deadline = Instant::now() + timeout;
-        let mut interval = RETRANSMIT_INITIAL;
-        let mut retransmissions = 0;
-
+    /// Receives the next message before the request's deadline, sending the outstanding request again
+    /// whenever a backoff interval passes without one: a single lost datagram would otherwise fail the
+    /// whole exchange. The schedule carries over between calls, so a message set aside does not restart it.
+    async fn receive_response(&mut self, retransmission: &mut Retransmission) -> anyhow::Result<Ikev2Message> {
         loop {
-            let wait = deadline.min(Instant::now() + interval);
+            let wait = match retransmission.next {
+                Some(next) => retransmission.deadline.min(next),
+                None => retransmission.deadline,
+            };
+
             match self
                 .transport
                 .receive(wait.saturating_duration_since(Instant::now()))
                 .await
             {
-                Err(e) if e.is::<Elapsed>() && Instant::now() < deadline => {
-                    retransmissions += 1;
-                    debug!("No response in {:?}, retransmission {}", interval, retransmissions);
+                Err(e)
+                    if retransmission.next.is_some()
+                        && e.is::<Elapsed>()
+                        && Instant::now() < retransmission.deadline =>
+                {
+                    retransmission.count += 1;
+                    debug!(
+                        "No response in {:?}, retransmission {}",
+                        retransmission.interval, retransmission.count
+                    );
                     self.transport.retransmit().await?;
-                    interval = (interval * 2).min(RETRANSMIT_MAX);
+                    retransmission.interval = (retransmission.interval * 2).min(RETRANSMIT_MAX);
+                    retransmission.next = Some(Instant::now() + retransmission.interval);
                 }
                 result => return result,
             }
@@ -1062,7 +1099,9 @@ impl Ikev2Service {
             }),
         ]);
 
-        let response = self.exchange(ExchangeType::CreateChildSa, payloads, None).await?;
+        let response = self
+            .exchange(ExchangeType::CreateChildSa, payloads, None, false)
+            .await?;
 
         let proposal = Self::parse_esp_proposal(&response, spi)?;
         let peer_nonce = Self::nonce_of(&response)?;
@@ -1096,7 +1135,8 @@ impl Ikev2Service {
             spis: vec![Bytes::copy_from_slice(&spi.to_be_bytes())],
         })];
 
-        self.exchange(ExchangeType::Informational, payloads, None).await?;
+        self.exchange(ExchangeType::Informational, payloads, None, false)
+            .await?;
 
         Ok(())
     }
@@ -1110,7 +1150,8 @@ impl Ikev2Service {
             spis: Vec::new(),
         })];
 
-        self.exchange(ExchangeType::Informational, payloads, None).await?;
+        self.exchange(ExchangeType::Informational, payloads, None, false)
+            .await?;
 
         Ok(())
     }
@@ -1136,7 +1177,9 @@ impl Ikev2Service {
 
         let payloads = vec![Payload::Configuration(Self::build_config_request(Some(address), false))];
 
-        let response = self.exchange(ExchangeType::Informational, payloads, None).await?;
+        let response = self
+            .exchange(ExchangeType::Informational, payloads, None, false)
+            .await?;
 
         let lease = OfficeModeLease {
             address: Self::config_address(&response, ConfigurationAttributeType::InternalIp4Address)
@@ -1957,10 +2000,11 @@ mod tests {
         fn disconnect(&mut self) {}
     }
 
-    /// A [`ScriptedTransport`] over UDP that loses the first `losses` responses, each found missing once
-    /// the full wait has passed.
+    /// A [`ScriptedTransport`] over UDP that delivers the first `delivered` responses, then loses the next
+    /// `losses`, each found missing once the full wait has passed.
     struct LossyTransport {
         script: ScriptedTransport,
+        delivered: usize,
         losses: usize,
         retransmissions: Arc<Mutex<usize>>,
     }
@@ -1972,7 +2016,8 @@ mod tests {
         }
 
         async fn receive(&mut self, timeout: Duration) -> anyhow::Result<Ikev2Message> {
-            if self.losses == 0 {
+            if self.delivered > 0 || self.losses == 0 {
+                self.delivered = self.delivered.saturating_sub(1);
                 return self.script.receive(timeout).await;
             }
             self.losses -= 1;
@@ -1996,6 +2041,7 @@ mod tests {
         let retransmissions = Arc::new(Mutex::new(0));
         let transport = LossyTransport {
             script: ScriptedTransport(script.clone()),
+            delivered: 0,
             losses,
             retransmissions: retransmissions.clone(),
         };
@@ -2027,6 +2073,90 @@ mod tests {
         assert!(error.is::<Elapsed>());
         assert_eq!(*retransmissions.lock().unwrap(), 3);
         assert_eq!(started.elapsed(), DEFAULT_TIMEOUT);
+    }
+
+    /// An [`authenticated_service`] over a [`LossyTransport`] that, after IKE_SA_INIT's response, delivers
+    /// `delivered` more and then loses `losses`.
+    async fn lossy_authenticated_service(delivered: usize, losses: usize) -> (Ikev2Service, Script, Arc<Mutex<usize>>) {
+        let (service, script) = new_service(|spi| vec![sa_init_response(spi, DhGroup::Modp1024, false)]);
+        let retransmissions = Arc::new(Mutex::new(0));
+        let transport = LossyTransport {
+            script: ScriptedTransport(script.clone()),
+            delivered: 1 + delivered,
+            losses,
+            retransmissions: retransmissions.clone(),
+        };
+        let mut service = Ikev2Service::new(Box::new(transport), service.session).unwrap();
+
+        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        service
+            .session
+            .set_sa_init_octets(false, Bytes::from_static(b"IKE_SA_INIT request octets"));
+        service
+            .session
+            .set_sa_init_octets(true, Bytes::from_static(b"IKE_SA_INIT response octets"));
+
+        (service, script, retransmissions)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_ike_auth_retransmits_until_answered() {
+        let (mut service, script, retransmissions) = lossy_authenticated_service(0, 2).await;
+        let started = Instant::now();
+
+        script.push(ike_auth_response(
+            &service,
+            1,
+            vec![
+                Payload::IdentificationResponder(responder_id()),
+                Payload::Authentication(responder_auth(&service.session)),
+                eap(EapCode::Request, Some(EapType::GenericTokenCard), b"Password:"),
+            ],
+        ));
+
+        let step = service.do_auth(auth_request()).await.unwrap();
+
+        assert!(matches!(step, Ikev2Step::NeedsChallenge(_)));
+        // IKE_SA_INIT and IKE_AUTH, each sent once by the service; the rest went through retransmit
+        assert_eq!(script.requests().len(), 2);
+        assert_eq!(*retransmissions.lock().unwrap(), 2);
+        // the backoff doubles from one second: 1 + 2
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_ike_auth_times_out_when_nothing_comes_back() {
+        let (mut service, _, retransmissions) = lossy_authenticated_service(0, usize::MAX).await;
+        let started = Instant::now();
+
+        let error = service.do_auth(auth_request()).await.unwrap_err();
+
+        assert!(error.is::<Elapsed>());
+        assert_eq!(*retransmissions.lock().unwrap(), 3);
+        assert_eq!(started.elapsed(), DEFAULT_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_eap_answer_is_not_retransmitted() {
+        let (mut service, script, retransmissions) = lossy_authenticated_service(1, usize::MAX).await;
+
+        script.push(ike_auth_response(
+            &service,
+            1,
+            vec![
+                Payload::IdentificationResponder(responder_id()),
+                Payload::Authentication(responder_auth(&service.session)),
+                eap(EapCode::Request, Some(EapType::GenericTokenCard), b"Password:"),
+            ],
+        ));
+        service.do_auth(auth_request()).await.unwrap();
+
+        let started = Instant::now();
+        let error = service.step(Bytes::from_static(b"secret")).await.unwrap_err();
+
+        assert!(error.is::<Elapsed>());
+        assert_eq!(*retransmissions.lock().unwrap(), 0);
+        assert_eq!(started.elapsed(), AUTH_TIMEOUT);
     }
 
     /// A service whose script is built around the SPI the session just picked.
