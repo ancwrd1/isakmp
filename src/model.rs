@@ -253,6 +253,6 @@ pub enum IkeCertificateValidation {
     None,
     /// By RFC1751-encoded fingerprints
     Fingerprints(Vec<String>),
-    /// By trusted system and/or custom root certificates (DER-encoded)
+    /// By a chain to the given root certificates (DER-encoded) alone, or to the system roots when empty
     TrustedIssuers(Vec<Bytes>),
 }

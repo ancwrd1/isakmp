@@ -22,7 +22,8 @@ use openssl::{
     x509::{X509, X509NameRef, X509StoreContext, store::X509StoreBuilder},
 };
 use rustls::{
-    client::danger::ServerCertVerifier,
+    RootCertStore,
+    client::{WebPkiServerVerifier, danger::ServerCertVerifier},
     crypto::CryptoProvider,
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
@@ -76,8 +77,9 @@ pub fn load_identity(identity: Identity) -> anyhow::Result<(bool, Option<Arc<dyn
 /// Validates the certificates the gateway sent in its IKE AUTH exchange, the end-entity certificate
 /// first, as RFC 7296 §3.6 requires of the certificate whose key signs AUTH.
 ///
-/// For [`IkeCertificateValidation::TrustedIssuers`] the end-entity certificate must also be valid for
-/// `server_name` or `server_ip`, at least one of which must be given.
+/// For [`IkeCertificateValidation::TrustedIssuers`] the chain must lead to one of the given roots, or to
+/// the system store when none are given, and the end-entity certificate must be valid for `server_name`
+/// or `server_ip`, at least one of which must be given.
 pub async fn validate_peer_certificates(
     certs: &[Bytes],
     validation: &IkeCertificateValidation,
@@ -150,8 +152,13 @@ fn validate_fingerprints(certs: &[Bytes], fingerprints: &[String]) -> anyhow::Re
     }
 }
 
-/// Builds a chain from the end-entity certificate to a root in the system store or in `roots`, and checks
-/// that the end-entity certificate is valid for one of `names`.
+/// Builds a chain from the end-entity certificate to one of `roots`, or to a root in the system store when
+/// `roots` is empty, and checks that the end-entity certificate is valid for one of `names`.
+///
+/// Custom roots replace the system store rather than extend it. They pin the gateway to its internal CA,
+/// typically because its certificate cannot be validated otherwise; with the public roots also trusted, an
+/// on-path attacker holding a publicly issued certificate for an address it controls would pass the name
+/// check whenever that address is among `names` (GHSA-9mp7-5rmj-g286).
 fn validate_trust_chain(certs: &[Bytes], roots: &[Bytes], names: &[ServerName<'static>]) -> anyhow::Result<()> {
     // the gateway may send PEM as well as DER, which the verifier does not take
     let certs = CertList::from_ipsec(&certs.iter().collect::<Vec<_>>())?;
@@ -165,8 +172,19 @@ fn validate_trust_chain(certs: &[Bytes], roots: &[Bytes], names: &[ServerName<'s
         .cloned()
         .unwrap_or_else(|| Arc::new(rustls_openssl::default_provider()));
 
-    let extra_roots = roots.iter().map(|root| CertificateDer::from(root.to_vec()));
-    let verifier = Verifier::new_with_extra_roots(extra_roots, provider)?;
+    let verifier: Arc<dyn ServerCertVerifier> = if roots.is_empty() {
+        debug!("Validating against the system root certificates");
+        Arc::new(Verifier::new(provider)?)
+    } else {
+        debug!("Validating against {} configured root certificate(s) only", roots.len());
+        let mut store = RootCertStore::empty();
+        for root in roots {
+            store
+                .add(CertificateDer::from(root.as_ref()))
+                .context("Invalid trusted root certificate")?;
+        }
+        WebPkiServerVerifier::builder_with_provider(Arc::new(store), provider).build()?
+    };
 
     let end_entity = CertificateDer::from(end_entity.as_ref());
     let intermediates = intermediates
@@ -1128,5 +1146,52 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn test_trusted_anchor_validation_with_intermediate() {
+        let root_key = rsa_key();
+        let root = certificate("Root CA", &root_key, None, true);
+        let intermediate_key = rsa_key();
+        let intermediate = certificate("Intermediate CA", &intermediate_key, Some((&root, &root_key)), true);
+        let gateway = certificate("gateway", &rsa_key(), Some((&intermediate, &intermediate_key)), false);
+
+        let root = Bytes::from(root.to_der().unwrap());
+        let intermediate = Bytes::from(intermediate.to_der().unwrap());
+        let gateway = Bytes::from(gateway.to_der().unwrap());
+
+        let trusted = IkeCertificateValidation::TrustedIssuers(vec![root]);
+        validate_peer_certificates(
+            &[gateway.clone(), intermediate.clone()],
+            &trusted,
+            Some(GATEWAY_NAME),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // the intermediate is not a root, and without it the chain is incomplete
+        assert!(
+            validate_peer_certificates(std::slice::from_ref(&gateway), &trusted, Some(GATEWAY_NAME), None)
+                .await
+                .is_err()
+        );
+
+        let intermediate_only = IkeCertificateValidation::TrustedIssuers(vec![intermediate]);
+        validate_peer_certificates(&[gateway], &intermediate_only, Some(GATEWAY_NAME), None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_trusted_anchor_validation_rejects_invalid_root() {
+        let (ca, gateway) = internal_ca();
+        let trusted = IkeCertificateValidation::TrustedIssuers(vec![ca, Bytes::from_static(b"not a certificate")]);
+
+        let err = validate_peer_certificates(&[gateway], &trusted, Some(GATEWAY_NAME), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Invalid trusted root certificate"), "{err}");
     }
 }
