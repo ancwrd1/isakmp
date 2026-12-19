@@ -39,6 +39,18 @@ const RSA_AUTH_DIGESTS: [DigestType; 4] = [
     DigestType::Sha512,
 ];
 
+/// Which of the responder's AUTH payloads is being verified, as that decides which methods prove anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponderAuth {
+    /// The AUTH that comes with IDr in the first IKE_AUTH response. It must be a signature made with the key
+    /// of the certificate the responder sent: a shared-key MIC keyed by SK_pr only proves that the peer ran
+    /// IKE_SA_INIT with us, which an on-path attacker can do (GHSA-ph24-8wq6-g3pf).
+    Initial,
+    /// The AUTH of the response that finishes IKE_AUTH. After EAP without an MSK it is a MIC keyed by SK_pr
+    /// (RFC 7296 §2.16), which binds the exchange to the responder the initial AUTH authenticated.
+    Final,
+}
+
 // RFC 7296 §3.8 only says SHA-1 SHOULD be supported.
 const DEFAULT_SIGNATURE_DIGEST: DigestType = DigestType::Sha1;
 const DEFAULT_GROUP: GroupType = GroupType::Oakley2;
@@ -193,8 +205,9 @@ impl Ikev2Session {
         id_r: &[u8],
         auth: &AuthenticationPayload,
         certificates: &[Bytes],
+        round: ResponderAuth,
     ) -> anyhow::Result<()> {
-        self.inner().verify_auth_r(id_r, auth, certificates)
+        self.inner().verify_auth_r(id_r, auth, certificates, round)
     }
 
     /// Derives the child SA keys and installs them for [`crate::esp`].
@@ -857,10 +870,19 @@ impl Ikev2SessionImpl {
         })
     }
 
-    fn verify_auth_r(&self, id_r: &[u8], auth: &AuthenticationPayload, certificates: &[Bytes]) -> anyhow::Result<()> {
+    fn verify_auth_r(
+        &self,
+        id_r: &[u8],
+        auth: &AuthenticationPayload,
+        certificates: &[Bytes],
+        round: ResponderAuth,
+    ) -> anyhow::Result<()> {
         let octets = self.signed_octets_r(id_r)?;
 
         match auth.auth_method {
+            AuthMethod::SharedKeyMic if round == ResponderAuth::Initial => {
+                anyhow::bail!("Responder authenticated with a shared-key MIC instead of a certificate signature");
+            }
             AuthMethod::SharedKeyMic => {
                 let expected = self.auth_shared_key(&octets, &self.session_keys.sk_pr, self.auth_key_pad)?;
 
@@ -1316,7 +1338,7 @@ mod tests {
     }
 
     #[test]
-    fn test_verify_auth_r_accepts_a_shared_key_mic() {
+    fn test_verify_auth_r_accepts_a_shared_key_mic_only_as_the_final_auth() {
         let session = authenticated();
         let keys = session.session_keys();
 
@@ -1328,18 +1350,45 @@ mod tests {
             data: shared_key_mic(&session, &keys.sk_pr, &octets, true),
         };
 
-        session.verify_auth_r(&id_r.to_bytes(), &auth, &[]).unwrap();
+        session
+            .verify_auth_r(&id_r.to_bytes(), &auth, &[], ResponderAuth::Final)
+            .unwrap();
 
         // keyed by SK_pi instead of SK_pr, i.e. our own direction
         let wrong_key = AuthenticationPayload {
             data: shared_key_mic(&session, &keys.sk_pi, &octets, true),
             ..auth.clone()
         };
-        assert!(session.verify_auth_r(&id_r.to_bytes(), &wrong_key, &[]).is_err());
+        assert!(
+            session
+                .verify_auth_r(&id_r.to_bytes(), &wrong_key, &[], ResponderAuth::Final)
+                .is_err()
+        );
+
+        // SK_pr is known to anyone who ran IKE_SA_INIT with us, so the same MIC authenticates
+        // nobody in the first response, even with the gateway's certificate alongside
+        let (_, certificate) = self_signed_certificate();
+        let err = session
+            .verify_auth_r(
+                &id_r.to_bytes(),
+                &auth,
+                std::slice::from_ref(&certificate),
+                ResponderAuth::Initial,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("shared-key MIC instead of a certificate signature"),
+            "{err}"
+        );
 
         // right MIC, wrong ID
         let other_id = id_payload(crate::ikev2::model::IdentificationType::Ipv4Address, &[10, 0, 0, 1]);
-        assert!(session.verify_auth_r(&other_id.to_bytes(), &auth, &[]).is_err());
+        assert!(
+            session
+                .verify_auth_r(&other_id.to_bytes(), &auth, &[], ResponderAuth::Final)
+                .is_err()
+        );
     }
 
     /// AUTH method 1 is RSASSA-PKCS1-v1_5 *with* the DigestInfo prefix, unlike
@@ -1364,7 +1413,12 @@ mod tests {
             };
 
             session
-                .verify_auth_r(&id_r.to_bytes(), &auth, std::slice::from_ref(&certificate))
+                .verify_auth_r(
+                    &id_r.to_bytes(),
+                    &auth,
+                    std::slice::from_ref(&certificate),
+                    ResponderAuth::Initial,
+                )
                 .unwrap();
 
             // a signature over other octets must not verify
@@ -1377,7 +1431,12 @@ mod tests {
 
             assert!(
                 session
-                    .verify_auth_r(&id_r.to_bytes(), &forged, std::slice::from_ref(&certificate))
+                    .verify_auth_r(
+                        &id_r.to_bytes(),
+                        &forged,
+                        std::slice::from_ref(&certificate),
+                        ResponderAuth::Initial
+                    )
                     .is_err()
             );
         }
@@ -1387,7 +1446,11 @@ mod tests {
             auth_method: AuthMethod::RsaDigitalSignature,
             data: Bytes::from_static(&[0; 256]),
         };
-        assert!(session.verify_auth_r(&id_r.to_bytes(), &auth, &[]).is_err());
+        assert!(
+            session
+                .verify_auth_r(&id_r.to_bytes(), &auth, &[], ResponderAuth::Initial)
+                .is_err()
+        );
     }
 
     /// The AUTH payload the machine-authentication round sends: an ordinary
@@ -1416,7 +1479,12 @@ mod tests {
         // as a responder AUTH over the certificate the round carries
         assert!(
             session
-                .verify_auth_r(&id_body, &auth, std::slice::from_ref(&certificate))
+                .verify_auth_r(
+                    &id_body,
+                    &auth,
+                    std::slice::from_ref(&certificate),
+                    ResponderAuth::Initial
+                )
                 .is_err()
         );
 

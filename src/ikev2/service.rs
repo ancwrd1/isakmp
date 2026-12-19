@@ -29,7 +29,7 @@ use crate::{
             KeyExchangePayload, NotifyPayload, Payload, Proposal, SecurityAssociationPayload, TrafficSelector,
             TrafficSelectorPayload, Transform,
         },
-        session::Ikev2Session,
+        session::{Ikev2Session, ResponderAuth},
     },
     message::IKEV2_VERSION,
     model::{IkeCertificateValidation, VID_CHECKPOINT},
@@ -800,7 +800,8 @@ impl Ikev2Service {
             })
             .context("No AUTH payload in the IKE_AUTH response")?;
 
-        self.session.verify_auth_r(&id_r.to_bytes(), auth, &certificates)?;
+        self.session
+            .verify_auth_r(&id_r.to_bytes(), auth, &certificates, ResponderAuth::Initial)?;
         debug!("Responder authenticated with {:?}", auth.auth_method);
 
         Ok((id_r, certificates))
@@ -890,8 +891,12 @@ impl Ikev2Service {
             })
             .context("No AUTH payload in the final IKE_AUTH response")?;
 
-        self.session
-            .verify_auth_r(&context.id_r.to_bytes(), auth, &context.certificates)?;
+        self.session.verify_auth_r(
+            &context.id_r.to_bytes(),
+            auth,
+            &context.certificates,
+            ResponderAuth::Final,
+        )?;
 
         let proposal = Self::parse_esp_proposal(&response, context.esp_spi)?;
         self.session.init_from_child_sa(proposal)?;
@@ -1919,7 +1924,7 @@ impl Ikev2Service {
 mod tests {
     use std::{
         collections::VecDeque,
-        sync::{Arc, Mutex},
+        sync::{Arc, LazyLock, Mutex},
     };
 
     use async_trait::async_trait;
@@ -1929,7 +1934,7 @@ mod tests {
         pkcs12::Pkcs12,
         pkey::{PKey, Private},
         rsa::Rsa,
-        sign::Verifier,
+        sign::{Signer, Verifier},
         x509::{X509, X509NameBuilder},
     };
     use secrecy::SecretString;
@@ -2103,7 +2108,8 @@ mod tests {
             1,
             vec![
                 Payload::IdentificationResponder(responder_id()),
-                Payload::Authentication(responder_auth(&service.session)),
+                gateway_certificate(),
+                Payload::Authentication(responder_signature(&service.session)),
                 eap(EapCode::Request, Some(EapType::GenericTokenCard), b"Password:"),
             ],
         ));
@@ -2139,7 +2145,8 @@ mod tests {
             1,
             vec![
                 Payload::IdentificationResponder(responder_id()),
-                Payload::Authentication(responder_auth(&service.session)),
+                gateway_certificate(),
+                Payload::Authentication(responder_signature(&service.session)),
                 eap(EapCode::Request, Some(EapType::GenericTokenCard), b"Password:"),
             ],
         ));
@@ -2801,24 +2808,66 @@ mod tests {
         }
     }
 
-    /// The responder's AUTH, computed from first principles rather than
-    /// through the session, so the test does not vouch for itself.
-    ///
-    /// The captured gateway signs its first AUTH with RSA and MICs the last
-    /// one; the loop treats them alike, and
-    /// `session::tests::test_verify_auth_r_accepts_an_rsa_signature` covers the
-    /// signature path.
-    fn responder_auth(session: &Ikev2Session) -> AuthenticationPayload {
+    /// `ResponderSignedOctets` (RFC 7296 §2.15), computed from first principles
+    /// rather than through the session, so the test does not vouch for itself.
+    fn responder_octets(session: &Ikev2Session) -> Vec<u8> {
         let crypto = session.crypto();
         let keys = session.session_keys();
         let id_r = responder_id().to_bytes();
 
-        let octets = [
+        [
             session.sa_init_response().as_ref(),
             session.initiator().nonce.as_ref(),
             crypto.prf(&keys.sk_pr, [id_r.as_ref()]).unwrap().as_ref(),
         ]
-        .concat();
+        .concat()
+    }
+
+    /// The gateway's key and certificate, generated once for the whole suite.
+    static GATEWAY_CERTIFICATE: LazyLock<(PKey<Private>, Bytes)> = LazyLock::new(|| {
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "gw VPN Certificate").unwrap();
+        let name = name.build();
+
+        let mut builder = X509::builder().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        builder.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+        builder.sign(&key, MessageDigest::sha256()).unwrap();
+
+        (key, Bytes::from(builder.build().to_der().unwrap()))
+    });
+
+    fn gateway_certificate() -> Payload {
+        Payload::Certificate(CertificatePayload {
+            encoding: CertificateEncoding::X509CertificateSignature,
+            data: GATEWAY_CERTIFICATE.1.clone(),
+        })
+    }
+
+    /// The first responder AUTH: an RSA signature by the gateway certificate,
+    /// SHA-1 as the captured gateway makes it.
+    fn responder_signature(session: &Ikev2Session) -> AuthenticationPayload {
+        let mut signer = Signer::new(MessageDigest::sha1(), &GATEWAY_CERTIFICATE.0).unwrap();
+        signer.update(&responder_octets(session)).unwrap();
+
+        AuthenticationPayload {
+            auth_method: AuthMethod::RsaDigitalSignature,
+            data: signer.sign_to_vec().unwrap().into(),
+        }
+    }
+
+    /// The final responder AUTH after EAP: a MIC keyed by SK_pr, as the
+    /// captured gateway sends it (RFC 7296 §2.16, EAP without an MSK).
+    fn responder_auth(session: &Ikev2Session) -> AuthenticationPayload {
+        let crypto = session.crypto();
+        let keys = session.session_keys();
+        let octets = responder_octets(session);
 
         let key = crypto.prf(&keys.sk_pr, [b"Key Pad for IKEv2".as_slice()]).unwrap();
 
@@ -2939,7 +2988,8 @@ mod tests {
             1,
             vec![
                 Payload::IdentificationResponder(responder_id()),
-                Payload::Authentication(responder_auth(&service.session)),
+                gateway_certificate(),
+                Payload::Authentication(responder_signature(&service.session)),
                 eap(
                     EapCode::Request,
                     Some(EapType::GenericTokenCard),
@@ -3079,7 +3129,8 @@ mod tests {
             1,
             vec![
                 Payload::IdentificationResponder(responder_id()),
-                Payload::Authentication(responder_auth(&service.session)),
+                gateway_certificate(),
+                Payload::Authentication(responder_signature(&service.session)),
                 eap(EapCode::Request, Some(EapType::GenericTokenCard), b"Password:"),
             ],
         ));
@@ -3135,7 +3186,8 @@ mod tests {
             1,
             vec![
                 Payload::IdentificationResponder(responder_id()),
-                Payload::Authentication(responder_auth(&service.session)),
+                gateway_certificate(),
+                Payload::Authentication(responder_signature(&service.session)),
                 eap(EapCode::Request, Some(EapType::GenericTokenCard), b"Password:"),
             ],
         ));
@@ -3165,7 +3217,8 @@ mod tests {
             1,
             vec![
                 Payload::IdentificationResponder(responder_id()),
-                Payload::Authentication(responder_auth(&service.session)),
+                gateway_certificate(),
+                Payload::Authentication(responder_signature(&service.session)),
                 eap(
                     EapCode::Request,
                     Some(EapType::GenericTokenCard),
@@ -3201,7 +3254,8 @@ mod tests {
             1,
             vec![
                 Payload::IdentificationResponder(responder_id()),
-                Payload::Authentication(responder_auth(&service.session)),
+                gateway_certificate(),
+                Payload::Authentication(responder_signature(&service.session)),
                 eap(EapCode::Request, Some(EapType::GenericTokenCard), b"Password:"),
             ],
         ));
@@ -3244,7 +3298,7 @@ mod tests {
     async fn test_ike_auth_rejects_a_responder_that_does_not_authenticate() {
         let (mut service, script) = authenticated_service().await;
 
-        let mut auth = responder_auth(&service.session);
+        let mut auth = responder_signature(&service.session);
         auth.data = Bytes::from(vec![0; auth.data.len()]);
 
         script.push(ike_auth_response(
@@ -3252,17 +3306,55 @@ mod tests {
             1,
             vec![
                 Payload::IdentificationResponder(responder_id()),
+                gateway_certificate(),
                 Payload::Authentication(auth),
                 eap(EapCode::Request, Some(EapType::GenericTokenCard), b"Password:"),
             ],
         ));
 
         let err = service.do_auth(auth_request()).await.unwrap_err().to_string();
-        assert!(err.contains("AUTH does not match"), "{err}");
+        assert!(err.contains("RSA AUTH signature does not verify"), "{err}");
     }
 
-    /// The responder's AUTH verifies, but the caller asked for its certificate to be validated
-    /// and it sent none: the exchange stops before the EAP loop starts.
+    /// Anyone who ran IKE_SA_INIT with us knows SK_pr, so a MIC keyed by it in the first
+    /// response proves nothing, even next to the real gateway's certificate, which is public.
+    /// It must stop the exchange before the EAP loop sends the password (GHSA-ph24-8wq6-g3pf).
+    #[tokio::test]
+    async fn test_ike_auth_rejects_a_shared_key_mic_in_the_first_response() {
+        let (mut service, script) = authenticated_service().await;
+
+        script.push(ike_auth_response(
+            &service,
+            1,
+            vec![
+                Payload::IdentificationResponder(responder_id()),
+                gateway_certificate(),
+                Payload::Authentication(responder_auth(&service.session)),
+                eap(EapCode::Request, Some(EapType::GenericTokenCard), b"Password:"),
+            ],
+        ));
+
+        let cert_list = crate::certs::CertList::from_ipsec(&[&GATEWAY_CERTIFICATE.1]).unwrap();
+        let fingerprint = crate::rfc1751::key_to_english(cert_list.fingerprint()[0..16].try_into().unwrap()).join(" ");
+
+        let err = service
+            .do_auth(Ikev2AuthRequest {
+                certificate_validation: IkeCertificateValidation::Fingerprints(vec![fingerprint]),
+                ..auth_request()
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            err.contains("shared-key MIC instead of a certificate signature"),
+            "{err}"
+        );
+        assert_eq!(script.requests().len(), 2, "IKE_SA_INIT and IKE_AUTH, no EAP response");
+    }
+
+    /// The responder's AUTH verifies against the certificate it sent, but that certificate does
+    /// not have the fingerprint the caller trusts: the exchange stops before the EAP loop starts.
     #[tokio::test]
     async fn test_ike_auth_validates_the_responder_certificate() {
         let (mut service, script) = authenticated_service().await;
@@ -3272,7 +3364,8 @@ mod tests {
             1,
             vec![
                 Payload::IdentificationResponder(responder_id()),
-                Payload::Authentication(responder_auth(&service.session)),
+                gateway_certificate(),
+                Payload::Authentication(responder_signature(&service.session)),
                 eap(EapCode::Request, Some(EapType::GenericTokenCard), b"Password:"),
             ],
         ));
@@ -3286,7 +3379,7 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(err.contains("No gateway certificate to validate"), "{err}");
+        assert!(err.contains("fingerprint validation failed"), "{err}");
         assert_eq!(script.requests().len(), 2);
     }
 
@@ -3376,7 +3469,8 @@ mod tests {
             1,
             vec![
                 Payload::IdentificationResponder(responder_id()),
-                Payload::Authentication(responder_auth(&service.session)),
+                gateway_certificate(),
+                Payload::Authentication(responder_signature(&service.session)),
             ],
         ));
         // the user round, where EAP begins
@@ -3491,7 +3585,8 @@ mod tests {
             1,
             vec![
                 Payload::IdentificationResponder(responder_id()),
-                Payload::Authentication(responder_auth(&service.session)),
+                gateway_certificate(),
+                Payload::Authentication(responder_signature(&service.session)),
             ],
         ));
 
@@ -3529,8 +3624,17 @@ mod tests {
             .session
             .set_sa_init_octets(true, Bytes::from_static(b"IKE_SA_INIT response octets"));
 
-        let mut payloads = vec![Payload::IdentificationResponder(responder_id())];
-        payloads.extend(final_payloads(&service));
+        // with no EAP, the first response is also the final one, so its AUTH is the signature
+        let mut payloads = vec![
+            Payload::IdentificationResponder(responder_id()),
+            gateway_certificate(),
+            Payload::Authentication(responder_signature(&service.session)),
+        ];
+        payloads.extend(
+            final_payloads(&service)
+                .into_iter()
+                .filter(|p| !matches!(p, Payload::Authentication(_))),
+        );
 
         script.push(ike_auth_response(&service, 1, payloads));
 
@@ -3579,7 +3683,8 @@ mod tests {
             1,
             vec![
                 Payload::IdentificationResponder(responder_id()),
-                Payload::Authentication(responder_auth(&service.session)),
+                gateway_certificate(),
+                Payload::Authentication(responder_signature(&service.session)),
             ],
         ));
 
@@ -3625,7 +3730,8 @@ mod tests {
             1,
             vec![
                 Payload::IdentificationResponder(responder_id()),
-                Payload::Authentication(responder_auth(&service.session)),
+                gateway_certificate(),
+                Payload::Authentication(responder_signature(&service.session)),
                 eap(
                     EapCode::Request,
                     Some(EapType::GenericTokenCard),
@@ -4363,7 +4469,8 @@ mod tests {
             1,
             vec![
                 Payload::IdentificationResponder(responder_id()),
-                Payload::Authentication(responder_auth(&service.session)),
+                gateway_certificate(),
+                Payload::Authentication(responder_signature(&service.session)),
                 eap(EapCode::Request, Some(EapType::GenericTokenCard), b"Password:"),
             ],
         ));
