@@ -254,8 +254,11 @@ impl<M: TransportMessage> IsakmpTransport<M> for UdpTransport<M> {
     }
 
     async fn receive(&mut self, timeout: Duration) -> anyhow::Result<M> {
+        // discarded messages must not extend the wait
+        let deadline = Instant::now() + timeout;
+
         let received_message = loop {
-            let data = tokio::time::timeout(timeout, self.receiver.recv())
+            let data = tokio::time::timeout_at(deadline, self.receiver.recv())
                 .await?
                 .context("Receive error")?;
 
@@ -317,7 +320,7 @@ mod tests {
         }
 
         fn decode(&mut self, data: &[u8]) -> anyhow::Result<Option<TestMessage>> {
-            Ok(Some(TestMessage(Bytes::copy_from_slice(data))))
+            Ok((data != b"discard").then(|| TestMessage(Bytes::copy_from_slice(data))))
         }
     }
 
@@ -485,5 +488,22 @@ mod tests {
         let message = transport.receive(Duration::from_secs(5)).await.unwrap();
         assert_eq!(message, TestMessage(Bytes::from_static(b"request")));
         assert!(esp_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_discarded_messages_do_not_extend_the_timeout() {
+        let (mut transport, gateway) = natt_pair(Duration::from_secs(60)).await;
+        let sender = tokio::spawn(async move {
+            loop {
+                gateway.send(b"\0\0\0\0discard").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        let result = tokio::time::timeout(Duration::from_secs(5), transport.receive(Duration::from_millis(200)))
+            .await
+            .expect("the wait was extended");
+        assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
+        sender.abort();
     }
 }

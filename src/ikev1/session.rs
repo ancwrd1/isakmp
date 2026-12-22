@@ -69,6 +69,23 @@ impl Ikev1Session {
         self.inner().decrypt_and_set_iv(data, id)
     }
 
+    /// Whether the key exchange is done, after which main mode continues encrypted.
+    pub fn has_keys(&self) -> bool {
+        !self.inner().session_keys.skeyid_e.is_empty()
+    }
+
+    /// Whether the cookies of a message are those of this IKE SA.
+    pub fn knows_sa(&self, initiator_spi: u64, responder_spi: u64) -> bool {
+        let inner = self.inner();
+        inner.initiator.spi == initiator_spi && inner.responder.spi == responder_spi
+    }
+
+    /// Whether the peer's last main mode message has been decrypted. The IVs of all later exchanges
+    /// derive from it, so their messages cannot be decrypted before.
+    pub fn phase1_complete(&self) -> bool {
+        self.inner().phase1_complete
+    }
+
     pub fn cipher_block_size(&self) -> usize {
         self.inner().cipher_block_size()
     }
@@ -175,6 +192,7 @@ struct Ikev1SessionImpl {
     responder: Arc<EndpointData>,
     session_keys: Arc<SessionKeys>,
     iv: HashMap<u32, Bytes>,
+    phase1_complete: bool,
     sa_bytes: Bytes,
     received_hashes: VecDeque<Bytes>,
     esp_in: Arc<EspCryptMaterial>,
@@ -211,6 +229,7 @@ impl Ikev1SessionImpl {
             }),
             session_keys: Arc::default(),
             iv: HashMap::default(),
+            phase1_complete: false,
             sa_bytes: Bytes::default(),
             received_hashes: VecDeque::new(),
             esp_in: Arc::default(),
@@ -461,6 +480,7 @@ impl Ikev1SessionImpl {
             id,
             Bytes::copy_from_slice(&data[data.len() - self.crypto.block_size()..]),
         );
+        self.phase1_complete |= id == 0;
 
         Ok(decrypted)
     }
@@ -554,6 +574,8 @@ impl Ikev1SessionImpl {
         self.responder = store.responder;
         self.session_keys = store.session_keys;
         self.iv = store.iv;
+        // only established sessions are saved
+        self.phase1_complete = true;
         self.sa_bytes = store.sa_bytes;
         self.received_hashes = store.received_hashes;
         self.crypto = Crypto::with_parameters(store.digest_type, store.cipher_type, store.group_type)?;
