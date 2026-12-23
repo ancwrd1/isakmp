@@ -8,16 +8,21 @@ use anyhow::{Context, anyhow};
 use bytes::Bytes;
 use cryptoki::{
     context::{CInitializeArgs, CInitializeFlags, Pkcs11},
-    mechanism::Mechanism,
+    error::{Error as Pkcs11Error, RvError},
+    mechanism::{
+        Mechanism, MechanismType,
+        eddsa::{EddsaParams, EddsaSignatureScheme},
+        rsa::{PkcsMgfType, PkcsPssParams},
+    },
     object::{Attribute, AttributeType, CertificateType, KeyType},
     session::{Session, UserType},
+    slot::Slot,
     types::AuthPin,
 };
 use openssl::{
     hash::MessageDigest,
     pkcs12::Pkcs12,
-    pkey::{PKey, Private},
-    rsa::Padding,
+    pkey::{Id, PKey, Private},
     sha::sha1,
     stack::Stack,
     x509::{X509, X509NameRef, X509StoreContext, store::X509StoreBuilder},
@@ -33,6 +38,7 @@ use secrecy::{ExposeSecret, SecretString};
 use tracing::{debug, trace};
 
 use crate::{
+    crypto::{DigestType, SignatureScheme, ecdsa_to_der},
     model::{Identity, IkeCertificateValidation},
     rfc1751::key_to_english,
 };
@@ -225,7 +231,17 @@ pub trait ClientCertificate {
 
     fn certs(&self) -> Vec<Bytes>;
 
-    fn sign(&self, data: &[u8]) -> anyhow::Result<Bytes>;
+    /// Whether the key can sign with `scheme`. Unless overridden, that is whether the scheme fits the first
+    /// certificate's key.
+    fn supports(&self, scheme: SignatureScheme) -> bool {
+        self.certs()
+            .first()
+            .and_then(|cert| from_der_or_pem(cert).ok()?.public_key().ok())
+            .is_some_and(|key| scheme.fits(&key))
+    }
+
+    /// Signs `data`, hashing it first where the scheme does.
+    fn sign(&self, scheme: SignatureScheme, data: &[u8]) -> anyhow::Result<Bytes>;
 }
 
 fn public_key_hash(cert: &X509) -> anyhow::Result<[u8; 20]> {
@@ -407,11 +423,8 @@ impl ClientCertificate for Pkcs8Certificate {
         self.certs.certs()
     }
 
-    fn sign(&self, data: &[u8]) -> anyhow::Result<Bytes> {
-        let mut buf = vec![0u8; self.pkey.size()];
-        let size = self.pkey.rsa()?.private_encrypt(data, &mut buf, Padding::PKCS1)?;
-
-        Ok(Bytes::copy_from_slice(&buf[0..size]))
+    fn sign(&self, scheme: SignatureScheme, data: &[u8]) -> anyhow::Result<Bytes> {
+        scheme.sign(&self.pkey, data)
     }
 }
 
@@ -420,13 +433,40 @@ pub(crate) struct Pkcs11Certificate {
     pin: SecretString,
     key_id: Option<Bytes>,
     certs: CertList,
+    mechanisms: Vec<MechanismType>,
+}
+
+/// The mechanism for a scheme, all of them ones that leave the hashing to us: tokens support those widest.
+fn pkcs11_mechanism(scheme: SignatureScheme) -> anyhow::Result<Mechanism<'static>> {
+    Ok(match scheme {
+        SignatureScheme::RsaPkcs1Raw | SignatureScheme::RsaPkcs1(_) => Mechanism::RsaPkcs,
+        SignatureScheme::RsaPss(digest) => {
+            let (hash_alg, mgf) = match digest {
+                DigestType::Sha256 => (MechanismType::SHA256, PkcsMgfType::MGF1_SHA256),
+                DigestType::Sha384 => (MechanismType::SHA384, PkcsMgfType::MGF1_SHA384),
+                DigestType::Sha512 => (MechanismType::SHA512, PkcsMgfType::MGF1_SHA512),
+                other => anyhow::bail!("No RSA-PSS with {other:?}"),
+            };
+            Mechanism::RsaPkcsPss(PkcsPssParams {
+                hash_alg,
+                mgf,
+                s_len: digest.hash_len().try_into()?,
+            })
+        }
+        SignatureScheme::Ecdsa(_) => Mechanism::Ecdsa,
+        SignatureScheme::Ed25519 => Mechanism::Eddsa(EddsaParams::new(EddsaSignatureScheme::Pure)),
+    })
 }
 
 impl Pkcs11Certificate {
-    fn init_session(driver_path: &Path, pin: &str) -> anyhow::Result<Session> {
+    fn init_session(driver_path: &Path, pin: &str) -> anyhow::Result<(Pkcs11, Slot, Session)> {
         debug!("Initializing PKCS11");
         let pkcs11 = Pkcs11::new(driver_path)?;
-        pkcs11.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK))?;
+        match pkcs11.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
+            // Each use loads the module anew, and one that a previous use left in memory, as SoftHSM, is still set up
+            Ok(()) | Err(Pkcs11Error::Pkcs11(RvError::CryptokiAlreadyInitialized, _)) => {}
+            Err(e) => return Err(e.into()),
+        }
 
         let slots = pkcs11.get_slots_with_token()?;
 
@@ -441,11 +481,17 @@ impl Pkcs11Certificate {
         debug!("Authenticating user");
         session.login(UserType::User, Some(&user_pin))?;
 
-        Ok(session)
+        Ok((pkcs11, slot, session))
     }
 
     pub fn new(driver_path: PathBuf, pin: SecretString, key_id: Option<Bytes>) -> anyhow::Result<Self> {
-        let session = Self::init_session(&driver_path, pin.expose_secret())?;
+        let (pkcs11, slot, session) = Self::init_session(&driver_path, pin.expose_secret())?;
+
+        // without the list the token is taken to do what every one does, PKCS#1 v1.5
+        let mechanisms = pkcs11.get_mechanism_list(slot).unwrap_or_else(|e| {
+            debug!("Cannot list the token's mechanisms: {e}");
+            Vec::new()
+        });
 
         let mut cert_template = vec![
             Attribute::Token(true),
@@ -474,6 +520,16 @@ impl Pkcs11Certificate {
             pin,
             key_id,
             certs: CertList(certs),
+            mechanisms,
+        })
+    }
+
+    fn key_type(&self) -> anyhow::Result<KeyType> {
+        let certificate = self.certs.0.first().context("No certificate on the token")?;
+        Ok(match certificate.public_key()?.id() {
+            Id::EC => KeyType::EC,
+            Id::ED25519 => KeyType::EC_EDWARDS,
+            _ => KeyType::RSA,
         })
     }
 }
@@ -503,14 +559,29 @@ impl ClientCertificate for Pkcs11Certificate {
         self.certs.certs()
     }
 
-    fn sign(&self, data: &[u8]) -> anyhow::Result<Bytes> {
-        let session = Self::init_session(&self.driver_path, self.pin.expose_secret())?;
+    fn supports(&self, scheme: SignatureScheme) -> bool {
+        let fits = self
+            .certs
+            .0
+            .first()
+            .and_then(|cert| cert.public_key().ok())
+            .is_some_and(|key| scheme.fits(&key));
+
+        fits && match pkcs11_mechanism(scheme) {
+            Ok(Mechanism::RsaPkcs) => true,
+            Ok(mechanism) => self.mechanisms.contains(&mechanism.mechanism_type()),
+            Err(_) => false,
+        }
+    }
+
+    fn sign(&self, scheme: SignatureScheme, data: &[u8]) -> anyhow::Result<Bytes> {
+        let (_pkcs11, _, session) = Self::init_session(&self.driver_path, self.pin.expose_secret())?;
 
         let mut priv_key_template = vec![
             Attribute::Token(true),
             Attribute::Private(true),
             Attribute::Sign(true),
-            Attribute::KeyType(KeyType::RSA),
+            Attribute::KeyType(self.key_type()?),
         ];
 
         if let Some(ref key_id) = self.key_id {
@@ -539,9 +610,15 @@ impl ClientCertificate for Pkcs11Certificate {
             session.login(UserType::ContextSpecific, Some(&user_pin))?;
         }
 
-        debug!("Signing data");
+        debug!("Signing with {scheme:?}");
 
-        Ok(session.sign(&Mechanism::RsaPkcs, key, data)?.into())
+        let signature = session.sign(&pkcs11_mechanism(scheme)?, key, &scheme.prepare(data)?)?;
+
+        match scheme {
+            // PKCS#11 returns r | s
+            SignatureScheme::Ecdsa(_) => ecdsa_to_der(&signature),
+            _ => Ok(signature.into()),
+        }
     }
 }
 
@@ -556,6 +633,7 @@ pub mod windows {
     use windows_sys::Win32::{Foundation::GetLastError, Security::Cryptography::*};
 
     use super::{CertList, ClientCertificate};
+    use crate::crypto::{DigestType, SignatureScheme, ecdsa_to_der};
 
     const HCCE_LOCAL_MACHINE: HCERTCHAINENGINE = 0x1 as HCERTCHAINENGINE;
     const MY_ENCODING_TYPE: CERT_QUERY_ENCODING_TYPE = PKCS_7_ASN_ENCODING | X509_ASN_ENCODING;
@@ -658,10 +736,10 @@ pub mod windows {
                         return Err(e);
                     }
                 };
-                if group != "RSA" {
+                if group != "RSA" && group != "ECDSA" {
                     let _ = NCryptFreeObject(key_handle);
                     CertFreeCertificateContext(cert_context);
-                    return Err(anyhow!("Private key algorithm group is not RSA: {}", group));
+                    return Err(anyhow!("Unsupported private key algorithm group: {}", group));
                 }
 
                 Ok(Self {
@@ -717,6 +795,45 @@ pub mod windows {
         }
     }
 
+    impl SystemCertificate {
+        fn sign_hash(
+            &self,
+            hash: &[u8],
+            padding: *const core::ffi::c_void,
+            flags: NCRYPT_FLAGS,
+        ) -> anyhow::Result<Bytes> {
+            let sign = |buf: &mut [u8]| -> anyhow::Result<usize> {
+                let buf_ptr = if buf.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    buf.as_mut_ptr()
+                };
+                let mut size: u32 = 0;
+                let status = unsafe {
+                    NCryptSignHash(
+                        self.key_handle,
+                        padding,
+                        hash.as_ptr(),
+                        hash.len() as u32,
+                        buf_ptr,
+                        buf.len() as u32,
+                        &mut size,
+                        flags | NCRYPT_SILENT_FLAG,
+                    )
+                };
+                if status != 0 {
+                    return Err(anyhow!("NCryptSignHash failed: 0x{:08x}", status));
+                }
+                Ok(size as usize)
+            };
+
+            let mut buf = vec![0u8; sign(&mut [])?];
+            let size = sign(&mut buf)?;
+            buf.truncate(size);
+            Ok(buf.into())
+        }
+    }
+
     impl Drop for SystemCertificate {
         fn drop(&mut self) {
             unsafe {
@@ -755,7 +872,28 @@ pub mod windows {
             self.certs.certs()
         }
 
-        fn sign(&self, data: &[u8]) -> anyhow::Result<Bytes> {
+        fn sign(&self, scheme: SignatureScheme, data: &[u8]) -> anyhow::Result<Bytes> {
+            let data = scheme.prepare(data)?;
+
+            match scheme {
+                SignatureScheme::RsaPkcs1Raw | SignatureScheme::RsaPkcs1(_) => {}
+                SignatureScheme::RsaPss(digest) => {
+                    let padding = BCRYPT_PSS_PADDING_INFO {
+                        pszAlgId: match digest {
+                            DigestType::Sha256 => BCRYPT_SHA256_ALGORITHM,
+                            DigestType::Sha384 => BCRYPT_SHA384_ALGORITHM,
+                            DigestType::Sha512 => BCRYPT_SHA512_ALGORITHM,
+                            other => return Err(anyhow!("No RSA-PSS with {:?}", other)),
+                        },
+                        cbSalt: digest.hash_len() as u32,
+                    };
+                    return self.sign_hash(&data, ptr::from_ref(&padding).cast(), NCRYPT_PAD_PSS_FLAG);
+                }
+                // CNG returns r | s
+                SignatureScheme::Ecdsa(_) => return ecdsa_to_der(&self.sign_hash(&data, ptr::null(), 0)?),
+                SignatureScheme::Ed25519 => return Err(anyhow!("CNG has no Ed25519 keys")),
+            }
+
             unsafe {
                 let flags = NCRYPT_SILENT_FLAG | NCRYPT_PAD_PKCS1_FLAG;
                 let mut needed: u32 = 0;
@@ -845,6 +983,7 @@ pub mod macos {
     use tracing::debug;
 
     use super::{CertList, ClientCertificate};
+    use crate::crypto::{DigestType, SignatureScheme};
 
     const SYSTEM_KEYCHAIN: &str = "/Library/Keychains/System.keychain";
 
@@ -873,8 +1012,8 @@ pub mod macos {
             let certs = CertList(Self::build_chain(&identity, cert)?);
 
             let entity = certs.0.first().context("Empty certificate chain")?;
-            if entity.public_key()?.id() != Id::RSA {
-                anyhow::bail!("Certificate public key is not RSA");
+            if !matches!(entity.public_key()?.id(), Id::RSA | Id::EC) {
+                anyhow::bail!("Certificate public key is neither RSA nor EC");
             }
 
             debug!("Acquiring private key reference");
@@ -978,13 +1117,23 @@ pub mod macos {
             self.certs.certs()
         }
 
-        /// PKCS#1 v1.5 type-1 padding over the caller's bytes as-is, without
-        /// adding a `DigestInfo`: IKEv1 signs the bare hash and IKEv2 passes
-        /// a prebuilt one (see [`crate::crypto::DigestType::digest_info`]).
-        fn sign(&self, data: &[u8]) -> anyhow::Result<Bytes> {
+        /// The PKCS#1 v1.5 algorithm is the one that pads the bytes as they are, without adding a
+        /// `DigestInfo`: IKEv1 signs the bare hash, and for IKEv2 `prepare` has added it.
+        fn sign(&self, scheme: SignatureScheme, data: &[u8]) -> anyhow::Result<Bytes> {
+            let algorithm = match scheme {
+                SignatureScheme::RsaPkcs1Raw | SignatureScheme::RsaPkcs1(_) => Algorithm::RSASignatureDigestPKCS1v15Raw,
+                SignatureScheme::RsaPss(DigestType::Sha256) => Algorithm::RSASignatureDigestPSSSHA256,
+                SignatureScheme::RsaPss(DigestType::Sha384) => Algorithm::RSASignatureDigestPSSSHA384,
+                SignatureScheme::RsaPss(DigestType::Sha512) => Algorithm::RSASignatureDigestPSSSHA512,
+                SignatureScheme::Ecdsa(DigestType::Sha256) => Algorithm::ECDSASignatureDigestX962SHA256,
+                SignatureScheme::Ecdsa(DigestType::Sha384) => Algorithm::ECDSASignatureDigestX962SHA384,
+                SignatureScheme::Ecdsa(DigestType::Sha512) => Algorithm::ECDSASignatureDigestX962SHA512,
+                other => anyhow::bail!("The keychain does not sign with {other:?}"),
+            };
+
             let signature = self
                 .key
-                .create_signature(Algorithm::RSASignatureDigestPKCS1v15Raw, data)
+                .create_signature(algorithm, &scheme.prepare(data)?)
                 .map_err(|e| anyhow!("SecKeyCreateSignature failed: {}", e))?;
             Ok(signature.into())
         }

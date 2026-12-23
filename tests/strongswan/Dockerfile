@@ -2,7 +2,8 @@ FROM docker.io/library/debian:trixie-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        strongswan-charon strongswan-swanctl libcharon-extra-plugins libstrongswan-extra-plugins iproute2 \
+        strongswan-charon strongswan-swanctl libcharon-extra-plugins libcharon-extauth-plugins \
+        libstrongswan-extra-plugins iproute2 \
     && rm -rf /var/lib/apt/lists/*
 
 # EAP-GTC checks the password with PAM: the user part of the identity is a local account

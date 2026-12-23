@@ -8,7 +8,7 @@ use bytes::Bytes;
 use crate::ikev2::{
     model::{
         ConfigurationAttributeType, ConfigurationType, DhGroup, EncryptionAlgorithm, ExtendedSequenceNumbers,
-        Ikev2EspProposal, IntegrityAlgorithm, NotifyType, ProtocolId, PseudoRandomFunction,
+        Ikev2EspProposal, IntegrityAlgorithm, NotifyType, ProtocolId, PseudoRandomFunction, SignatureHashAlgorithm,
     },
     payload::{
         ConfigurationAttribute, ConfigurationPayload, IdentificationPayload, Proposal, TrafficSelector, Transform,
@@ -109,6 +109,12 @@ pub struct Ikev2Config {
     pub force_udp_encapsulation: bool,
     /// Whether to offer IKE fragmentation (RFC 7383). It is used only if the gateway accepts it, and over UDP.
     pub fragmentation: bool,
+    /// The hashes for AUTH method 14 (RFC 7427), in order of preference: SHA-2, and `Identity` for Ed25519. When
+    /// empty the method is neither offered nor used, which leaves RSA with SHA-1 and ECDSA.
+    pub signature_hashes: Vec<SignatureHashAlgorithm>,
+    /// Whether an RSA certificate signs with RSASSA-PSS once the gateway supports AUTH method 14. A gateway has no
+    /// way to say that it does not support PSS; for one of those, this selects RSASSA-PKCS1-v1_5.
+    pub rsa_pss: bool,
     pub check_point: Option<CheckPointExtensions>,
 }
 
@@ -168,6 +174,13 @@ impl Default for Ikev2Config {
             auth_timeout: AUTH_TIMEOUT,
             force_udp_encapsulation: false,
             fragmentation: true,
+            signature_hashes: vec![
+                SignatureHashAlgorithm::Sha2_256,
+                SignatureHashAlgorithm::Sha2_384,
+                SignatureHashAlgorithm::Sha2_512,
+                SignatureHashAlgorithm::Identity,
+            ],
+            rsa_pss: true,
             check_point: None,
         }
     }
@@ -179,6 +192,8 @@ impl Ikev2Config {
     pub fn check_point() -> Self {
         let mut config = Self {
             check_point: Some(CheckPointExtensions::default()),
+            // their client does not offer any, and signs with method 1
+            signature_hashes: Vec::new(),
             ..Self::default()
         };
 
@@ -226,6 +241,10 @@ impl Ikev2Config {
 
         for group in &self.dh_groups {
             group.to_group_type()?;
+        }
+
+        for hash in &self.signature_hashes {
+            anyhow::ensure!(hash.is_supported(), "Unsupported signature hash {hash:?}");
         }
 
         Ok(())
@@ -403,7 +422,10 @@ mod tests {
     #[test]
     fn test_unusable_offers_are_rejected() {
         type Break = fn(&mut Ikev2Config);
-        let cases: [(&str, Break); 12] = [
+        let cases: [(&str, Break); 13] = [
+            ("SHA-1 signatures", |c| {
+                c.signature_hashes.push(SignatureHashAlgorithm::Sha1)
+            }),
             ("no IKE proposal", |c| c.ike_proposals.clear()),
             ("no ESP proposal", |c| c.esp_proposals.clear()),
             ("no group", |c| c.dh_groups.clear()),

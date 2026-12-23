@@ -10,6 +10,7 @@ use anyhow::Context;
 use bytes::{BufMut, Bytes, BytesMut};
 use openssl::sha::sha1;
 use rand::random;
+use secrecy::SecretSlice;
 use tokio::time::{Instant, error::Elapsed};
 use tracing::{debug, trace, warn};
 
@@ -23,14 +24,16 @@ use crate::{
         model::{
             CertificateEncoding, ConfigurationAttributeType, ConfigurationType, DhGroup, EapCode, EapType,
             EncryptionAlgorithm, ExchangeType, ExtendedSequenceNumbers, Flags, Ikev2EspProposal, Ikev2SaProposal,
-            IntegrityAlgorithm, NotifyType, ProtocolId, TransformType,
+            IntegrityAlgorithm, NotifyType, ProtocolId, SignatureHashAlgorithm, TransformType,
         },
+        mschapv2,
         payload::{
             CertificatePayload, ConfigurationAttribute, DeletePayload, IdentificationPayload, KeyExchangePayload,
             NotifyPayload, Payload, Proposal, SecurityAssociationPayload, TrafficSelector, TrafficSelectorPayload,
             Transform,
         },
         session::{Ikev2Session, ResponderAuth},
+        signature::SignaturePolicy,
     },
     message::IKEV2_VERSION,
     model::{IkeCertificateValidation, VID_CHECKPOINT},
@@ -65,6 +68,9 @@ const RETRANSMIT_INITIAL: Duration = Duration::from_secs(1);
 const RETRANSMIT_MAX: Duration = Duration::from_secs(16);
 
 const MAX_SA_INIT_ATTEMPTS: usize = 6;
+
+// A login takes a handful of EAP requests that need no answer from the user. This many in a row lead nowhere.
+const MAX_AUTOMATIC_EAP_ANSWERS: usize = 10;
 
 // RFC 7296 §2.10 wants at least 16 octets, and no less than half the PRF's key size.
 const CHILD_SA_NONCE_SIZE: usize = 32;
@@ -195,6 +201,14 @@ impl Ikev2Service {
             )));
         }
 
+        if !self.config.signature_hashes.is_empty() {
+            let hashes = self.config.signature_hashes.iter();
+            payloads.push(Payload::Notify(NotifyPayload::new(
+                NotifyType::SignatureHashAlgorithms,
+                hashes.flat_map(|hash| u16::from(*hash).to_be_bytes()).collect(),
+            )));
+        }
+
         if let Some(check_point) = &self.config.check_point {
             payloads.push(Payload::VendorId(BasicPayload::new(Bytes::from_static(VID_CHECKPOINT))));
 
@@ -298,6 +312,7 @@ impl Ikev2Service {
         }
         self.session
             .set_fragmentation(self.config.fragmentation && fragmentation);
+        self.session.set_signature_policy(self.signature_policy(&response));
 
         self.log_certificate_requests(&response);
 
@@ -323,6 +338,34 @@ impl Ikev2Service {
         );
 
         Ok(result)
+    }
+
+    /// RFC 7427 §4: AUTH method 14 takes a hash that both sides have announced.
+    fn signature_policy(&self, response: &Ikev2Message) -> SignaturePolicy {
+        let announced = response
+            .find_notify(NotifyType::SignatureHashAlgorithms)
+            .map(|notify| {
+                notify
+                    .data
+                    .as_chunks()
+                    .0
+                    .iter()
+                    .map(|hash| u16::from_be_bytes(*hash).into())
+                    .collect::<Vec<SignatureHashAlgorithm>>()
+            })
+            .unwrap_or_default();
+        debug!("Gateway's signature hashes: {announced:?}");
+
+        let accepted = self.config.signature_hashes.clone();
+        SignaturePolicy {
+            common: accepted
+                .iter()
+                .copied()
+                .filter(|hash| announced.contains(hash))
+                .collect(),
+            accepted,
+            rsa_pss: self.config.rsa_pss,
+        }
     }
 
     /// Logs the CAs the gateway accepts client certificates from: a list of SHA-1 key hashes, RFC 7296 §3.7.
@@ -523,7 +566,8 @@ impl AuthPrompt {
         self.eap.eap_type
     }
 
-    /// The method's data. EAP-GTC defines it as text to display.
+    /// The method's data. EAP-GTC defines it as text to display. For EAP-MSCHAPv2 it is binary, and the answer to
+    /// give [`Ikev2Service::step`] is the password.
     pub fn data(&self) -> &Bytes {
         &self.eap.data
     }
@@ -531,6 +575,8 @@ impl AuthPrompt {
 
 #[derive(Debug)]
 pub enum Ikev2Step {
+    /// The user has to answer. With the Check Point profile every EAP request comes here; otherwise those for the
+    /// identity, for a method we lack and for the end of EAP-MSCHAPv2 are answered without.
     NeedsChallenge(AuthPrompt),
     Done(Box<AuthResult>),
 }
@@ -580,6 +626,19 @@ struct ChosenIkeProposal {
     proposal: Ikev2SaProposal,
 }
 
+/// What an IKE_AUTH response leads to.
+enum AuthProgress {
+    Step(Ikev2Step),
+    /// An EAP response to send without asking the user.
+    Answer(EapMessage),
+}
+
+impl AuthProgress {
+    fn done(result: AuthResult) -> Self {
+        Self::Step(Ikev2Step::Done(Box::new(result)))
+    }
+}
+
 struct AuthContext {
     id_i: IdentificationPayload,
     id_r: IdentificationPayload,
@@ -587,8 +646,19 @@ struct AuthContext {
     esp_spi: u32,
     username: String,
     pending: Option<EapMessage>,
+    mschapv2: MsChapV2,
     authenticated: bool,
     final_auth: ResponderAuth,
+}
+
+/// How far an EAP-MSCHAPv2 login has got.
+enum MsChapV2 {
+    NotStarted,
+    /// The challenge is answered. The server has yet to prove that it knows the password.
+    Answered(mschapv2::Answered),
+    Verified(SecretSlice<u8>),
+    /// The server refused the answer, for this reason. An EAP Failure is to follow.
+    Failed(String),
 }
 
 enum ClientAuth {
@@ -627,6 +697,8 @@ impl Ikev2Service {
         debug!("Begin IKE_AUTH");
 
         anyhow::ensure!(self.session.is_keyed(), "IKE_AUTH before IKE_SA_INIT");
+
+        self.session.set_eap_msk(None);
 
         let client_auth = self.client_auth();
 
@@ -692,6 +764,7 @@ impl Ikev2Service {
             esp_spi,
             username: request.username,
             pending: None,
+            mschapv2: MsChapV2::NotStarted,
             authenticated: matches!(client_auth, ClientAuth::User(_) | ClientAuth::PreSharedKey),
             final_auth,
         });
@@ -896,27 +969,106 @@ impl Ikev2Service {
     }
 
     pub async fn step(&mut self, answer: Bytes) -> anyhow::Result<Ikev2Step> {
-        let pending = self
+        let (auth, pending) = self
             .auth
             .as_mut()
-            .and_then(|auth| auth.pending.take())
+            .and_then(|auth| auth.pending.take().map(|pending| (auth, pending)))
             .context("No outstanding challenge to answer")?;
 
-        let response = self
-            .exchange(
-                ExchangeType::IkeAuth,
-                vec![Payload::Eap(BasicPayload::new_sensitive(
-                    EapMessage::response(&pending, answer).to_bytes(),
-                ))],
-                Some(self.config.auth_timeout),
-                false,
-            )
-            .await?;
+        let answer = if self.config.check_point.is_none() && pending.eap_type == Some(EapType::MsChapV2) {
+            let mschapv2::Request::Challenge { id, challenge } = mschapv2::Request::parse(&pending.data)? else {
+                anyhow::bail!("No EAP-MSCHAPv2 challenge to answer");
+            };
+            let (response, answered) = mschapv2::respond(id, &challenge, &auth.username, &answer)?;
+            auth.mschapv2 = MsChapV2::Answered(answered);
+            response
+        } else {
+            answer
+        };
+
+        let response = self.answer_eap(EapMessage::response(&pending, answer), false).await?;
 
         self.continue_auth(response).await
     }
 
-    async fn continue_auth(&mut self, response: Ikev2Message) -> anyhow::Result<Ikev2Step> {
+    async fn answer_eap(&mut self, answer: EapMessage, retransmit: bool) -> anyhow::Result<Ikev2Message> {
+        self.exchange(
+            ExchangeType::IkeAuth,
+            vec![Payload::Eap(BasicPayload::new_sensitive(answer.to_bytes()))],
+            Some(self.config.auth_timeout),
+            retransmit,
+        )
+        .await
+    }
+
+    /// The answer to an EAP request that needs nothing from the user, `None` when it does.
+    fn automatic_eap_answer(&mut self, request: &EapMessage) -> anyhow::Result<Option<EapMessage>> {
+        anyhow::ensure!(request.code == EapCode::Request, "Unexpected EAP {:?}", request.code);
+        let auth = self.auth.as_mut().context("IKE_AUTH is not running")?;
+
+        let data = match request.eap_type {
+            Some(EapType::Identity) => {
+                anyhow::ensure!(
+                    !auth.username.is_empty(),
+                    "The gateway asks for a user name, and there is none"
+                );
+                Bytes::copy_from_slice(auth.username.as_bytes())
+            }
+            // RFC 3748 §5.2: a message for the user, acknowledged with an empty response
+            Some(EapType::Notification) => {
+                debug!("EAP notification: {}", request.data.escape_ascii());
+                Bytes::new()
+            }
+            Some(EapType::MsChapV2) => {
+                let state = std::mem::replace(&mut auth.mschapv2, MsChapV2::NotStarted);
+                match (mschapv2::Request::parse(&request.data)?, state) {
+                    (mschapv2::Request::Challenge { .. }, MsChapV2::NotStarted) => {
+                        anyhow::ensure!(!auth.username.is_empty(), "EAP-MSCHAPv2 needs a user name");
+                        return Ok(None);
+                    }
+                    (mschapv2::Request::Success { message }, MsChapV2::Answered(answered)) => {
+                        auth.mschapv2 = MsChapV2::Verified(answered.verify(&message)?);
+                        Bytes::from_static(mschapv2::SUCCESS_RESPONSE)
+                    }
+                    (mschapv2::Request::Failure { message }, MsChapV2::Answered(_)) => {
+                        // also when it allows another try: the caller starts over
+                        auth.mschapv2 = MsChapV2::Failed(mschapv2::failure_reason(&message));
+                        Bytes::from_static(mschapv2::FAILURE_RESPONSE)
+                    }
+                    _ => anyhow::bail!("EAP-MSCHAPv2 request out of order"),
+                }
+            }
+            // RFC 3748 §2.1: once a method has begun there is no other
+            _ if !matches!(auth.mschapv2, MsChapV2::NotStarted) => {
+                anyhow::bail!("The gateway changed the EAP method to {:?}", request.eap_type)
+            }
+            Some(EapType::GenericTokenCard | EapType::OneTimePassword) => return Ok(None),
+            // RFC 3748 §5.3.1: the methods we would rather have
+            _ => {
+                debug!("Refusing EAP method {:?}", request.eap_type);
+                let methods = [EapType::MsChapV2, EapType::GenericTokenCard];
+                return Ok(Some(EapMessage {
+                    eap_type: Some(EapType::LegacyNak),
+                    ..EapMessage::response(request, methods.into_iter().map(u8::from).collect())
+                }));
+            }
+        };
+
+        Ok(Some(EapMessage::response(request, data)))
+    }
+
+    async fn continue_auth(&mut self, mut response: Ikev2Message) -> anyhow::Result<Ikev2Step> {
+        for _ in 0..MAX_AUTOMATIC_EAP_ANSWERS {
+            match self.process_auth(response).await? {
+                AuthProgress::Step(step) => return Ok(step),
+                AuthProgress::Answer(answer) => response = self.answer_eap(answer, true).await?,
+            }
+        }
+
+        anyhow::bail!("The gateway keeps sending EAP requests")
+    }
+
+    async fn process_auth(&mut self, response: Ikev2Message) -> anyhow::Result<AuthProgress> {
         let eap = response
             .payloads
             .iter()
@@ -939,7 +1091,7 @@ impl Ikev2Service {
 
             debug!("Authentication accepted, no EAP requested");
 
-            return self.finish(response, auth_log).map(Box::new).map(Ikev2Step::Done);
+            return self.finish(response, auth_log).map(AuthProgress::done);
         };
 
         // whoever else has the key could be asking for the password
@@ -949,17 +1101,38 @@ impl Ikev2Service {
         );
 
         match eap.code {
-            EapCode::Failure => return Err(Self::eap_failure(&response)),
+            EapCode::Failure => {
+                return Err(match self.auth.as_mut().map(|auth| &auth.mschapv2) {
+                    Some(MsChapV2::Failed(reason)) => anyhow::anyhow!("{reason}"),
+                    _ => Self::eap_failure(&response),
+                });
+            }
             EapCode::Success => {
+                let auth = self.auth.as_mut().context("IKE_AUTH is not running")?;
+                match std::mem::replace(&mut auth.mschapv2, MsChapV2::NotStarted) {
+                    MsChapV2::NotStarted => {}
+                    MsChapV2::Answered(_) | MsChapV2::Failed(_) => {
+                        anyhow::bail!("The EAP server did not prove that it knows the password")
+                    }
+                    MsChapV2::Verified(msk) => self.session.set_eap_msk(Some(msk)),
+                }
+
                 debug!("EAP succeeded, sending AUTH");
             }
             _ => {
                 trace!("EAP challenge: {:?} id {}", eap.eap_type, eap.identifier);
 
+                // the Check Point client's caller answers everything, the identity included
+                if self.config.check_point.is_none()
+                    && let Some(answer) = self.automatic_eap_answer(&eap)?
+                {
+                    return Ok(AuthProgress::Answer(answer));
+                }
+
                 let auth = self.auth.as_mut().context("IKE_AUTH is not running")?;
                 auth.pending = Some(eap.clone());
 
-                return Ok(Ikev2Step::NeedsChallenge(AuthPrompt { eap }));
+                return Ok(AuthProgress::Step(Ikev2Step::NeedsChallenge(AuthPrompt { eap })));
             }
         }
 
@@ -970,7 +1143,7 @@ impl Ikev2Service {
             .exchange(ExchangeType::IkeAuth, vec![Payload::Authentication(auth)], None, true)
             .await?;
 
-        self.finish(response, auth_log).map(Box::new).map(Ikev2Step::Done)
+        self.finish(response, auth_log).map(AuthProgress::done)
     }
 
     fn finish(&mut self, response: Ikev2Message, auth_log: Option<Bytes>) -> anyhow::Result<AuthResult> {
@@ -5503,6 +5676,292 @@ mod tests {
             let request = &script.requests()[0];
             let truthful = nat_detection_hash(request.initiator_spi, 0, LOCAL);
             assert_eq!(source_hash(request).unwrap().data != truthful, force_udp_encapsulation);
+        }
+    }
+
+    fn mschapv2_request(op: u8, body: &[u8]) -> Payload {
+        let mut data = vec![op, 7];
+        data.extend((4 + body.len() as u16).to_be_bytes());
+        data.extend(body);
+        Payload::Eap(BasicPayload::new(
+            EapMessage {
+                code: EapCode::Request,
+                identifier: 80,
+                eap_type: Some(EapType::MsChapV2),
+                data: data.into(),
+            }
+            .to_bytes(),
+        ))
+    }
+
+    fn mschapv2_challenge() -> Payload {
+        mschapv2_request(1, &[&[16][..], &[0x5a; 16], b"server"].concat())
+    }
+
+    fn sent_eap(script: &Script, index: usize) -> EapMessage {
+        match sent_payload(&script.requests()[index], PayloadType::ExtensibleAuthentication) {
+            Some(Payload::Eap(eap)) => EapMessage::parse(&eap.data).unwrap(),
+            other => panic!("no EAP in request {index}: {other:?}"),
+        }
+    }
+
+    /// A password login whose first response carries `request`.
+    async fn eap_service(request: Payload) -> (Ikev2Service, Script) {
+        let (mut service, script) = standard_service(Identity::None).await;
+        service.config.ts_i = vec![TrafficSelector::any_ipv4()];
+        service.config.ts_r = vec![TrafficSelector::any_ipv4()];
+        script.push(ike_auth_response(
+            &service,
+            1,
+            vec![
+                Payload::IdentificationResponder(responder_id()),
+                gateway_certificate(),
+                Payload::Authentication(responder_signature(&service.session)),
+                request,
+            ],
+        ));
+        (service, script)
+    }
+
+    /// The server's side of EAP-MSCHAPv2 for the response the client sent: its proof, and the MSK. The arithmetic
+    /// is pinned to the RFC's vectors in the method's own tests.
+    fn mschapv2_server(response: &EapMessage, password: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let peer_challenge = response.data[5..21].try_into().unwrap();
+        mschapv2::server_side(&[0x5a; 16], peer_challenge, "testuser", password)
+    }
+
+    #[tokio::test]
+    async fn test_eap_mschapv2_login_is_keyed_by_the_msk() {
+        for keyed_by_msk in [true, false] {
+            let (mut service, script) = eap_service(eap(EapCode::Request, Some(EapType::Identity), b"")).await;
+
+            // after the identity, a method we lack
+            script.push(ike_auth_response(
+                &service,
+                2,
+                vec![eap(EapCode::Request, Some(EapType::Md5Challenge), b"\x01x")],
+            ));
+            script.push(ike_auth_response(&service, 3, vec![mschapv2_challenge()]));
+
+            let step = service.do_auth(auth_request()).await.unwrap();
+            let Ikev2Step::NeedsChallenge(prompt) = step else {
+                panic!("expected a challenge, got {step:?}")
+            };
+            assert_eq!(prompt.eap_type(), Some(EapType::MsChapV2));
+
+            let identity = sent_eap(&script, 2);
+            assert_eq!(
+                (identity.eap_type, identity.data.as_ref()),
+                (Some(EapType::Identity), &b"testuser"[..])
+            );
+            let nak = sent_eap(&script, 3);
+            assert_eq!(
+                (nak.eap_type, nak.data.as_ref()),
+                (Some(EapType::LegacyNak), &[26, 6][..])
+            );
+
+            // the peer challenge is random, so the server's half is made up as the response comes in
+            let (session, requests) = (service.session.clone(), script.clone());
+            let responses = script.responses.clone();
+            let template = ike_auth_response(&service, 0, vec![]);
+            let last = final_payloads(&service);
+            let server = tokio::spawn(async move {
+                while requests.requests().len() < 5 {
+                    tokio::task::yield_now().await;
+                }
+                let (proof, msk) = mschapv2_server(&sent_eap(&requests, 4), b"password");
+
+                let mut last = last;
+                let keys = session.session_keys();
+                last[0] = responder_mic(&session, if keyed_by_msk { &msk } else { &keys.sk_pr });
+                let mut queue = responses.lock().unwrap();
+                for (message_id, payloads) in [
+                    (4, vec![mschapv2_request(3, &proof)]),
+                    (5, vec![eap(EapCode::Success, None, b"")]),
+                    (6, last),
+                ] {
+                    queue.push_back(Ikev2Message {
+                        message_id,
+                        payloads,
+                        ..template.clone()
+                    });
+                }
+                msk
+            });
+            service.transport = Box::new(WaitingTransport(script.clone()));
+
+            let result = service.step(Bytes::from_static(b"password")).await;
+            let msk = server.await.unwrap();
+
+            assert_eq!(sent_eap(&script, 5).data.as_ref(), [3]);
+            let request = &script.requests()[6];
+            let Some(Payload::Authentication(auth)) = sent_payload(request, PayloadType::Authentication) else {
+                panic!("no AUTH")
+            };
+            assert_eq!(auth.auth_method, AuthMethod::SharedKeyMic);
+            let crypto = service.session.crypto();
+            let id_i = service.config.id_i.clone().unwrap().to_bytes();
+            let octets = service.session.signed_octets_i(&id_i).unwrap();
+            let key = crypto.prf(&msk, [b"Key Pad for IKEv2".as_slice()]).unwrap();
+            assert_eq!(auth.data, crypto.prf(&key, [octets.as_ref()]).unwrap());
+
+            if keyed_by_msk {
+                assert!(matches!(result.unwrap(), Ikev2Step::Done(_)));
+            } else {
+                let err = result.unwrap_err().to_string();
+                assert!(err.contains("not keyed by the EAP MSK"), "{err}");
+            }
+        }
+    }
+
+    /// Like [`ScriptedTransport`], but waits for a response to be scripted.
+    struct WaitingTransport(Script);
+
+    #[async_trait]
+    impl IsakmpTransport<Ikev2Message> for WaitingTransport {
+        async fn send(&mut self, message: &Ikev2Message) -> anyhow::Result<()> {
+            ScriptedTransport(self.0.clone()).send(message).await
+        }
+
+        async fn receive(&mut self, _timeout: Duration) -> anyhow::Result<Ikev2Message> {
+            loop {
+                if let Some(message) = self.0.responses.lock().unwrap().pop_front() {
+                    return Ok(message);
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+
+        fn disconnect(&mut self) {}
+    }
+
+    /// Answers an EAP-MSCHAPv2 challenge, to which the server says `replies`.
+    async fn answered_mschapv2(replies: Vec<Payload>) -> (Script, String) {
+        let (mut service, script) = eap_service(mschapv2_challenge()).await;
+        for (message_id, reply) in (2..).zip(replies) {
+            script.push(ike_auth_response(&service, message_id, vec![reply]));
+        }
+        service.do_auth(auth_request()).await.unwrap();
+        let err = service.step(Bytes::from_static(b"password")).await.unwrap_err();
+        (script, err.to_string())
+    }
+
+    #[tokio::test]
+    async fn test_eap_mschapv2_server_has_to_prove_itself() {
+        // a wrong proof is not acknowledged, and none at all is no better
+        let wrong = mschapv2_request(3, format!("S={} M=ok", "00".repeat(20)).as_bytes());
+        for reply in [wrong, eap(EapCode::Success, None, b"")] {
+            let (script, err) = answered_mschapv2(vec![reply]).await;
+            assert!(err.contains("did not prove"), "{err}");
+            assert_eq!(script.requests().len(), 3);
+        }
+
+        // nor is a second challenge, or asking for the password itself instead
+        for reply in [
+            mschapv2_challenge(),
+            eap(EapCode::Request, Some(EapType::GenericTokenCard), b"Password"),
+        ] {
+            let (script, _) = answered_mschapv2(vec![reply]).await;
+            assert_eq!(script.requests().len(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_eap_mschapv2_failure_is_acknowledged_and_explained() {
+        let failure = mschapv2_request(4, b"E=691 R=1 C=00000000000000000000000000000000 V=3 M=no");
+        let (script, err) = answered_mschapv2(vec![failure, eap(EapCode::Failure, None, b"")]).await;
+        assert_eq!(sent_eap(&script, 3).data.as_ref(), [4]);
+        assert_eq!(err, "EAP authentication failed: wrong user name or password");
+    }
+
+    #[tokio::test]
+    async fn test_automatic_eap_answers_are_limited() {
+        let notification = || eap(EapCode::Request, Some(EapType::Notification), b"hello");
+        let (mut service, script) = eap_service(notification()).await;
+        for message_id in 2..40 {
+            script.push(ike_auth_response(&service, message_id, vec![notification()]));
+        }
+        let err = service.do_auth(auth_request()).await.unwrap_err().to_string();
+        assert!(err.contains("keeps sending"), "{err}");
+        assert_eq!(script.requests().len(), 2 + MAX_AUTOMATIC_EAP_ANSWERS);
+    }
+
+    #[tokio::test]
+    async fn test_eap_identity_needs_a_user_name() {
+        let (mut service, _) = eap_service(eap(EapCode::Request, Some(EapType::Identity), b"")).await;
+        let request = Ikev2AuthRequest {
+            username: String::new(),
+            ..auth_request()
+        };
+        assert!(service.do_auth(request).await.is_err());
+    }
+
+    /// snx-rs answers the identity request itself.
+    #[tokio::test]
+    async fn test_check_point_caller_answers_every_eap_request() {
+        for (eap_type, data) in [
+            (EapType::Identity, &b""[..]),
+            (EapType::MsChapV2, b"\x01"),
+            (EapType::Tls, b" "),
+        ] {
+            let (mut service, script) = eap_service(eap(EapCode::Request, Some(eap_type), data)).await;
+            service.config = Ikev2Config::check_point();
+            let step = service.do_auth(auth_request()).await.unwrap();
+            let Ikev2Step::NeedsChallenge(prompt) = step else {
+                panic!("expected a challenge, got {step:?}")
+            };
+            assert_eq!(prompt.eap_type(), Some(eap_type));
+
+            service.step(Bytes::from_static(b"answer")).await.unwrap_err();
+            assert_eq!(sent_eap(&script, 2).data.as_ref(), b"answer");
+        }
+    }
+
+    /// The hashes are announced, and what the gateway announces decides how AUTH is signed.
+    #[tokio::test]
+    async fn test_signature_hashes_are_negotiated() {
+        let (identity, _, _) = machine_identity();
+        let Identity::Pkcs12 { data, password, .. } = identity else {
+            unreachable!()
+        };
+
+        for (announced, auth_method) in [
+            (Some(&[0, 1, 0, 3, 0x12, 0x34, 9][..]), AuthMethod::DigitalSignature),
+            (Some(&[0, 1]), AuthMethod::RsaDigitalSignature),
+            (None, AuthMethod::RsaDigitalSignature),
+        ] {
+            let identity = Identity::Pkcs12 {
+                data: data.clone(),
+                password: password.clone(),
+                hybrid_auth: false,
+            };
+            let (mut service, script) = new_service_for(identity, |spi| {
+                let mut response = sa_init_response(spi, DhGroup::Ecp256, false);
+                response.payloads.extend(announced.map(|hashes| {
+                    Payload::Notify(NotifyPayload::new(
+                        NotifyType::SignatureHashAlgorithms,
+                        Bytes::from_static(hashes),
+                    ))
+                }));
+                vec![response]
+            });
+            service.config = standard_config();
+            service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+            for response in [false, true] {
+                service
+                    .session
+                    .set_sa_init_octets(response, Bytes::from_static(b"octets"));
+            }
+            service.do_auth(auth_request()).await.unwrap_err();
+
+            let requests = script.requests();
+            let offer = requests[0].find_notify(NotifyType::SignatureHashAlgorithms).unwrap();
+            assert_eq!(offer.data.as_ref(), [0, 2, 0, 3, 0, 4, 0, 5]);
+
+            let Some(Payload::Authentication(auth)) = sent_payload(&requests[1], PayloadType::Authentication) else {
+                panic!("no AUTH")
+            };
+            assert_eq!(auth.auth_method, auth_method);
         }
     }
 }

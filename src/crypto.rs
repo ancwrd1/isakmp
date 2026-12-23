@@ -5,11 +5,12 @@ use openssl::{
     derive::Deriver,
     dh::Dh,
     ec::{EcGroup, EcKey, EcPoint, PointConversionForm},
-    hash::{Hasher, MessageDigest},
+    ecdsa::EcdsaSig,
+    hash::{Hasher, MessageDigest, hash},
     nid::Nid,
-    pkey::{PKey, Private},
+    pkey::{HasPublic, Id, PKey, PKeyRef, Private},
     rsa::Padding,
-    sign::{Signer, Verifier},
+    sign::{RsaPssSaltlen, Signer, Verifier},
     symm::{Cipher, Crypter, Mode},
     x509::X509,
 };
@@ -114,6 +115,126 @@ impl DigestType {
 
         Ok(buf.freeze())
     }
+}
+
+/// Constant-time comparison of a MAC with one the peer sent, whose length is not to be trusted:
+/// `openssl::memcmp::eq` panics when the lengths differ.
+pub(crate) fn mac_eq(expected: &[u8], received: &[u8]) -> bool {
+    expected.len() == received.len() && openssl::memcmp::eq(expected, received)
+}
+
+/// How a certificate's key signs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureScheme {
+    /// RSASSA-PKCS1-v1_5 padding over the data itself, with nothing to say what it is. IKEv1 signs its hash so.
+    RsaPkcs1Raw,
+    /// RSASSA-PKCS1-v1_5 (RFC 8017 §8.2).
+    RsaPkcs1(DigestType),
+    /// RSASSA-PSS (RFC 8017 §8.1) with MGF1 over the same digest and a salt as long as it.
+    RsaPss(DigestType),
+    /// ECDSA. The signature is a DER `ECDSA-Sig-Value`.
+    Ecdsa(DigestType),
+    /// Pure Ed25519 (RFC 8032).
+    Ed25519,
+}
+
+impl SignatureScheme {
+    /// Whether a key is of the kind this scheme is for, and large enough.
+    pub fn fits<T: HasPublic>(self, key: &PKeyRef<T>) -> bool {
+        match self {
+            Self::RsaPkcs1Raw | Self::RsaPkcs1(_) => key.id() == Id::RSA,
+            // RFC 8017 §9.1.1: the encoding holds the hash, the salt and two octets more
+            Self::RsaPss(digest) => {
+                matches!(key.id(), Id::RSA | Id::RSA_PSS) && key.bits() as usize > 8 * (2 * digest.hash_len() + 2)
+            }
+            Self::Ecdsa(_) => key.id() == Id::EC,
+            Self::Ed25519 => key.id() == Id::ED25519,
+        }
+    }
+
+    /// What a token or system key store that does not hash is given to sign.
+    pub fn prepare(self, data: &[u8]) -> anyhow::Result<Bytes> {
+        match self {
+            Self::RsaPkcs1Raw | Self::Ed25519 => Ok(Bytes::copy_from_slice(data)),
+            Self::RsaPkcs1(digest) => digest.digest_info(data),
+            Self::RsaPss(digest) | Self::Ecdsa(digest) => Ok(Bytes::copy_from_slice(&hash(digest.into(), data)?)),
+        }
+    }
+
+    pub fn sign(self, key: &PKeyRef<Private>, data: &[u8]) -> anyhow::Result<Bytes> {
+        let signature = match self {
+            Self::RsaPkcs1Raw | Self::RsaPkcs1(_) => {
+                let mut buf = vec![0u8; key.size()];
+                let size = key
+                    .rsa()?
+                    .private_encrypt(&self.prepare(data)?, &mut buf, Padding::PKCS1)?;
+                buf.truncate(size);
+                buf
+            }
+            Self::RsaPss(digest) => {
+                let mut signer = Signer::new(digest.into(), key)?;
+                signer.set_rsa_padding(Padding::PKCS1_PSS)?;
+                signer.set_rsa_pss_saltlen(RsaPssSaltlen::DIGEST_LENGTH)?;
+                signer.set_rsa_mgf1_md(digest.into())?;
+                signer.sign_oneshot_to_vec(data)?
+            }
+            Self::Ecdsa(digest) => Signer::new(digest.into(), key)?.sign_oneshot_to_vec(data)?,
+            Self::Ed25519 => Signer::new_without_digest(key)?.sign_oneshot_to_vec(data)?,
+        };
+
+        Ok(signature.into())
+    }
+
+    /// Verifies a signature, whose PSS salt has `salt_len` octets where that is not the length of the digest.
+    pub fn verify<T: HasPublic>(
+        self,
+        key: &PKeyRef<T>,
+        salt_len: Option<u8>,
+        data: &[u8],
+        signature: &[u8],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(self.fits(key), "{self:?} does not fit the certificate's key");
+
+        let verified = match self {
+            Self::RsaPkcs1Raw => anyhow::bail!("A raw signature names no digest to verify it with"),
+            Self::RsaPkcs1(digest) | Self::Ecdsa(digest) => {
+                Verifier::new(digest.into(), key)?.verify_oneshot(signature, data)
+            }
+            Self::RsaPss(digest) => {
+                let mut verifier = Verifier::new(digest.into(), key)?;
+                verifier.set_rsa_padding(Padding::PKCS1_PSS)?;
+                verifier.set_rsa_pss_saltlen(match salt_len {
+                    Some(len) => RsaPssSaltlen::custom(len.into()),
+                    None => RsaPssSaltlen::DIGEST_LENGTH,
+                })?;
+                verifier.set_rsa_mgf1_md(digest.into())?;
+                verifier.verify_oneshot(signature, data)
+            }
+            Self::Ed25519 => Verifier::new_without_digest(key)?.verify_oneshot(signature, data),
+        };
+
+        verified?.then_some(()).context("Signature verification failed!")
+    }
+}
+
+/// The DER form of an ECDSA signature given as `r | s`, both of the curve's length: what tokens return, and what
+/// the AUTH methods of RFC 4754 carry.
+pub fn ecdsa_to_der(raw: &[u8]) -> anyhow::Result<Bytes> {
+    anyhow::ensure!(
+        !raw.is_empty() && raw.len().is_multiple_of(2),
+        "Malformed ECDSA signature"
+    );
+    let (r, s) = raw.split_at(raw.len() / 2);
+    let signature = EcdsaSig::from_private_components(BigNum::from_slice(r)?, BigNum::from_slice(s)?)?;
+    Ok(signature.to_der()?.into())
+}
+
+/// The reverse of [`ecdsa_to_der`], for a curve whose coordinates have `len` octets.
+pub fn ecdsa_from_der(der: &[u8], len: usize) -> anyhow::Result<Bytes> {
+    let signature = EcdsaSig::from_der(der)?;
+    let mut raw = signature.r().to_vec_padded(len as i32)?;
+    raw.extend(signature.s().to_vec_padded(len as i32)?);
+    Ok(raw.into())
 }
 
 impl From<DigestType> for MessageDigest {
@@ -1166,5 +1287,74 @@ mod tests {
         assert_eq!(left_pad(&[1, 2], 4).unwrap(), Bytes::from_static(&[0, 0, 1, 2]));
         assert_eq!(left_pad(&[1, 2], 2).unwrap(), Bytes::from_static(&[1, 2]));
         assert!(left_pad(&[1, 2, 3], 2).is_err());
+    }
+
+    fn ec_key(curve: Nid) -> PKey<Private> {
+        PKey::from_ec_key(EcKey::generate(&EcGroup::from_curve_name(curve).unwrap()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn test_signature_schemes() {
+        let rsa = PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
+        let ec = ec_key(Nid::SECP384R1);
+        let ed = PKey::generate_ed25519().unwrap();
+
+        let cases = [
+            (&rsa, SignatureScheme::RsaPkcs1(DigestType::Sha256)),
+            (&rsa, SignatureScheme::RsaPss(DigestType::Sha256)),
+            (&rsa, SignatureScheme::RsaPss(DigestType::Sha512)),
+            (&ec, SignatureScheme::Ecdsa(DigestType::Sha384)),
+            (&ed, SignatureScheme::Ed25519),
+        ];
+
+        for (key, scheme) in cases {
+            let signature = scheme.sign(key, b"data").unwrap();
+            scheme.verify(key, None, b"data", &signature).unwrap();
+            assert!(scheme.verify(key, None, b"other", &signature).is_err(), "{scheme:?}");
+
+            // no scheme is satisfied by another's signature or key
+            for (other_key, other) in cases {
+                if other != scheme {
+                    assert!(other.verify(other_key, None, b"data", &signature).is_err(), "{other:?}");
+                }
+                if other_key.id() != key.id() {
+                    assert!(!other.fits(key));
+                    assert!(other.verify(key, None, b"data", &signature).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_pss_salt_length_and_key_size() {
+        let key = PKey::from_rsa(openssl::rsa::Rsa::generate(1024).unwrap()).unwrap();
+        // 64 octets of hash and as many of salt do not fit in 128
+        assert!(!SignatureScheme::RsaPss(DigestType::Sha512).fits(&key));
+
+        let scheme = SignatureScheme::RsaPss(DigestType::Sha256);
+        let signature = scheme.sign(&key, b"data").unwrap();
+        scheme.verify(&key, Some(32), b"data", &signature).unwrap();
+        assert!(scheme.verify(&key, Some(20), b"data", &signature).is_err());
+    }
+
+    #[test]
+    fn test_ecdsa_signature_forms() {
+        let key = ec_key(Nid::SECP521R1);
+        let scheme = SignatureScheme::Ecdsa(DigestType::Sha512);
+        let der = scheme.sign(&key, b"data").unwrap();
+
+        let raw = ecdsa_from_der(&der, 66).unwrap();
+        assert_eq!(raw.len(), 132);
+        assert_eq!(ecdsa_to_der(&raw).unwrap(), der);
+
+        // leading zeros are part of the raw form and not of the DER one
+        let small = [vec![0; 31], vec![1], vec![0; 31], vec![2]].concat();
+        let der = ecdsa_to_der(&small).unwrap();
+        assert_eq!(der.as_ref(), [0x30, 6, 2, 1, 1, 2, 1, 2]);
+        assert_eq!(ecdsa_from_der(&der, 32).unwrap(), small);
+
+        assert!(ecdsa_to_der(&[]).is_err());
+        assert!(ecdsa_to_der(&[1, 2, 3]).is_err());
+        assert!(ecdsa_from_der(&der, 0).is_err());
     }
 }

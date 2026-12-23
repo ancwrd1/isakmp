@@ -29,20 +29,31 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# issue NAME SUBJECT EXTENSIONS: a certificate by the test CA
+# issue NAME SUBJECT EXTENSIONS KEY...: a certificate by the test CA, with a key of the given kind
 issue() {
-    openssl req -newkey rsa:2048 -nodes -keyout "$certs/$1.key" -out "$certs/$1.csr" -subj "$2" 2>/dev/null
-    printf '%s\n' "$3" > "$certs/$1.ext"
-    openssl x509 -req -in "$certs/$1.csr" -CA "$certs/ca.pem" -CAkey "$certs/ca.key" -CAcreateserial \
-        -days 2 -sha256 -extfile "$certs/$1.ext" -out "$certs/$1.pem" 2>/dev/null
+    name_=$1 subject=$2 extensions=$3
+    shift 3
+    openssl req -newkey "$@" -nodes -keyout "$certs/$name_.key" -out "$certs/$name_.csr" -subj "$subject" 2>/dev/null
+    printf '%s\n' "$extensions" > "$certs/$name_.ext"
+    openssl x509 -req -in "$certs/$name_.csr" -CA "$certs/ca.pem" -CAkey "$certs/ca.key" -CAcreateserial \
+        -days 2 -sha256 -extfile "$certs/$name_.ext" -out "$certs/$name_.pem" 2>/dev/null
 }
 
 openssl req -x509 -newkey rsa:2048 -nodes -keyout "$certs/ca.key" -out "$certs/ca.pem" -days 2 \
     -subj "/O=isakmp test/CN=CA" 2>/dev/null
 openssl x509 -in "$certs/ca.pem" -outform DER -out "$certs/ca.der"
-issue gateway "/O=isakmp test/CN=gw.example.com" "subjectAltName=DNS:gw.example.com"
-issue client "/O=isakmp test/CN=client" "subjectAltName=email:rsa@example.com"
-cat "$certs/client.key" "$certs/client.pem" > "$certs/identity.pem"
+# issue_pair KIND KEY...: the gateway's certificate, and the client's as identity-KIND.pem
+issue_pair() {
+    kind=$1
+    shift
+    issue "gateway-$kind" "/O=isakmp test/CN=gw.example.com" "subjectAltName=DNS:gw.example.com" "$@"
+    issue "client-$kind" "/O=isakmp test/CN=client $kind" \
+        "subjectAltName=email:$kind@example.com,email:$kind-pkcs1@example.com" "$@"
+    cat "$certs/client-$kind.key" "$certs/client-$kind.pem" > "$certs/identity-$kind.pem"
+}
+issue_pair rsa rsa:2048
+issue_pair ecdsa ec -pkeyopt ec_paramgen_curve:P-384
+issue_pair ed25519 ed25519
 
 # built first, as there may be no way out of the network the tests run in
 cargo test --test strongswan --no-run
@@ -52,8 +63,10 @@ cargo test --test strongswan --no-run
 # AUDIT_WRITE is for PAM; docker grants it by default, podman does not
 "$engine" create --name "$name" --network "$name" --cap-add NET_ADMIN --cap-add AUDIT_WRITE isakmp-strongswan >/dev/null
 "$engine" cp "$certs/ca.pem" "$name:/etc/swanctl/x509ca/ca.pem"
-"$engine" cp "$certs/gateway.pem" "$name:/etc/swanctl/x509/gateway.pem"
-"$engine" cp "$certs/gateway.key" "$name:/etc/swanctl/private/gateway.key"
+for kind in rsa ecdsa ed25519; do
+    "$engine" cp "$certs/gateway-$kind.pem" "$name:/etc/swanctl/x509/gateway-$kind.pem"
+    "$engine" cp "$certs/gateway-$kind.key" "$name:/etc/swanctl/private/gateway-$kind.key"
+done
 "$engine" start "$name" >/dev/null
 
 tries=0

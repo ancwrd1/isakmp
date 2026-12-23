@@ -1,8 +1,11 @@
 pub mod codec;
 pub mod config;
 pub mod eap;
+mod md4;
 pub mod message;
 pub mod model;
+mod mschapv2;
 pub mod payload;
 pub mod service;
 pub mod session;
+pub mod signature;

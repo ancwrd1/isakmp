@@ -405,6 +405,18 @@ registry! {
 }
 
 registry! {
+    /// Hashes in SIGNATURE_HASH_ALGORITHMS, RFC 7427 §7.
+    SignatureHashAlgorithm: u16 {
+        Sha1 = 1,
+        Sha2_256 = 2,
+        Sha2_384 = 3,
+        Sha2_512 = 4,
+        /// RFC 8420: no hash ahead of the signature algorithm's own, which is how Ed25519 signs.
+        Identity = 5,
+    }
+}
+
+registry! {
     /// Identification types, RFC 7296 §3.5.
     IdentificationType: u8 {
         Ipv4Address = 1,

@@ -253,16 +253,112 @@ async fn test_login_without_an_assigned_address() {
     client.exercise(Ipv4Addr::new(10, 97, 0, 7)).await;
 }
 
+/// Logs in with the client certificate of a kind of key, to a gateway with one of the same kind.
+async fn certificate_login(kind: &str, change: impl FnOnce(&mut Ikev2Config)) {
+    let identity = Identity::Pkcs8 {
+        data: certificate_file(&format!("identity-{kind}.pem")),
+        hybrid_auth: false,
+    };
+    let mut config = config(&format!("{kind}@example.com"));
+    change(&mut config);
+    let mut client = Client::connect(identity, config).await;
+    let result = client.login().await;
+    client.exercise(assigned_address(&result)).await;
+}
+
+/// RSASSA-PSS both ways, the only signature the connection allows.
 #[tokio::test]
 #[ignore = "needs a gateway, see tests/strongswan/run.sh"]
 async fn test_rsa_certificate() {
+    certificate_login("rsa", |_| {}).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a gateway, see tests/strongswan/run.sh"]
+async fn test_rsa_signature_the_gateway_does_not_allow() {
     let identity = Identity::Pkcs8 {
-        data: certificate_file("identity.pem"),
+        data: certificate_file("identity-rsa.pem"),
         hybrid_auth: false,
     };
-    let mut client = Client::connect(identity, config("rsa@example.com")).await;
-    let result = client.login().await;
+    let config = Ikev2Config {
+        rsa_pss: false,
+        ..config("rsa@example.com")
+    };
+    let mut client = Client::connect(identity, config).await;
+    let err = client.service.do_auth(auth_request()).await.unwrap_err().to_string();
+    assert!(err.contains("AuthenticationFailed"), "{err}");
+}
+
+/// AUTH method 14 with RSASSA-PKCS1-v1_5, and method 1.
+#[tokio::test]
+#[ignore = "needs a gateway, see tests/strongswan/run.sh"]
+async fn test_rsa_certificate_without_pss() {
+    let id = |config: &mut Ikev2Config| config.id_i = Some(IdentificationPayload::email("rsa-pkcs1@example.com"));
+    certificate_login("rsa", |config| {
+        id(config);
+        config.rsa_pss = false;
+    })
+    .await;
+    certificate_login("rsa", |config| {
+        id(config);
+        config.signature_hashes.clear();
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs a gateway, see tests/strongswan/run.sh"]
+async fn test_ecdsa_certificate() {
+    certificate_login("ecdsa", |_| {}).await;
+}
+
+/// AUTH method 10, for a gateway without RFC 7427.
+#[tokio::test]
+#[ignore = "needs a gateway, see tests/strongswan/run.sh"]
+async fn test_ecdsa_certificate_without_signature_hashes() {
+    certificate_login("ecdsa", |config| config.signature_hashes.clear()).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a gateway, see tests/strongswan/run.sh"]
+async fn test_ed25519_certificate() {
+    certificate_login("ed25519", |_| {}).await;
+}
+
+/// Runs EAP-MSCHAPv2 up to the password, after an EAP-Identity that the service answers by itself.
+async fn mschapv2_challenge() -> Client {
+    let mut client = Client::connect(Identity::None, config("mschapv2@example.com")).await;
+    let request = Ikev2AuthRequest {
+        username: "user".to_owned(),
+        ..auth_request()
+    };
+
+    let step = client.service.do_auth(request).await.unwrap();
+    let Ikev2Step::NeedsChallenge(prompt) = step else {
+        panic!("expected a challenge, got {step:?}")
+    };
+    assert_eq!(prompt.eap_type(), Some(EapType::MsChapV2));
+    client
+}
+
+/// The gateway accepts nothing but an AUTH keyed by the MSK here, and so do we.
+#[tokio::test]
+#[ignore = "needs a gateway, see tests/strongswan/run.sh"]
+async fn test_eap_mschapv2() {
+    let mut client = mschapv2_challenge().await;
+    let step = client.service.step(Bytes::from("mschapv2 pässword")).await.unwrap();
+    let Ikev2Step::Done(result) = step else {
+        panic!("expected the login to finish, got {step:?}")
+    };
     client.exercise(assigned_address(&result)).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a gateway, see tests/strongswan/run.sh"]
+async fn test_wrong_eap_mschapv2_password_is_refused() {
+    let mut client = mschapv2_challenge().await;
+    let err = client.service.step(Bytes::from("wrong")).await.unwrap_err().to_string();
+    assert!(err.contains("wrong user name or password"), "{err}");
 }
 
 #[tokio::test]

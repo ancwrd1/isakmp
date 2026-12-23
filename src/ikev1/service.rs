@@ -11,7 +11,7 @@ use tracing::{debug, trace, warn};
 
 use crate::{
     certs::validate_peer_certificates,
-    crypto::CipherType,
+    crypto::{CipherType, SignatureScheme},
     ikev1::{message::Ikev1Message, model::*, payload::*, session::Ikev1Session},
     message::IKEV1_VERSION,
     model::DataAttribute,
@@ -556,7 +556,9 @@ impl Ikev1Service {
                     })
                 }));
 
-                let sig_payload = Payload::MachineSignature(BasicPayload::new(client_cert.sign(&hash_i)?));
+                let sig_payload = Payload::MachineSignature(BasicPayload::new(
+                    client_cert.sign(SignatureScheme::RsaPkcs1Raw, &hash_i)?,
+                ));
 
                 payloads.push(sig_payload);
             } else {
@@ -568,7 +570,9 @@ impl Ikev1Service {
                     })
                 }));
 
-                let sig_payload = Payload::Signature(BasicPayload::new(client_cert.sign(&hash_i)?));
+                let sig_payload = Payload::Signature(BasicPayload::new(
+                    client_cert.sign(SignatureScheme::RsaPkcs1Raw, &hash_i)?,
+                ));
 
                 payloads.push(sig_payload);
             }

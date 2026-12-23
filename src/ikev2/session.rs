@@ -14,12 +14,13 @@ use tracing::{debug, warn};
 
 use crate::{
     certs::ClientCertificate,
-    crypto::{CipherType, Crypto, DigestType, GroupType},
+    crypto::{CipherType, Crypto, DigestType, GroupType, mac_eq},
     ikev2::{
         codec::{DirectionalKeys, Ikev2Codec, Ikev2Crypt},
         message::Ikev2Message,
         model::{AuthMethod, Ikev2EspProposal, Ikev2SaProposal, IntegrityAlgorithm},
         payload::AuthenticationPayload,
+        signature::{self, SignaturePolicy},
     },
     message::IsakmpMessageCodec,
     model::{EspCryptMaterial, Identity},
@@ -47,8 +48,9 @@ pub enum ResponderAuth {
     /// of the certificate the responder sent: a shared-key MIC keyed by SK_pr only proves that the peer ran
     /// IKE_SA_INIT with us, which an on-path attacker can do (GHSA-ph24-8wq6-g3pf).
     Initial,
-    /// The AUTH of the response that finishes IKE_AUTH. After EAP without an MSK it is a MIC keyed by SK_pr
-    /// (RFC 7296 §2.16), which binds the exchange to the responder the initial AUTH authenticated.
+    /// The AUTH of the response that finishes IKE_AUTH. After EAP it is a MIC (RFC 7296 §2.16), keyed by the MSK
+    /// if the method made one, and then nothing else is accepted. Without an MSK it is keyed by SK_pr, which
+    /// binds the exchange to the responder the initial AUTH authenticated.
     Final,
     /// The only responder AUTH of a pre-shared key login: a MIC keyed by that key. Nothing else is accepted, as
     /// a certificate the caller has not asked to validate would prove less than knowing the key does.
@@ -58,12 +60,6 @@ pub enum ResponderAuth {
 // RFC 7296 §3.8 only says SHA-1 SHOULD be supported.
 const DEFAULT_SIGNATURE_DIGEST: DigestType = DigestType::Sha1;
 const DEFAULT_GROUP: GroupType = GroupType::Oakley2;
-
-/// Constant-time comparison of a MAC with one the peer sent, whose length is not to be trusted:
-/// `openssl::memcmp::eq` panics when the lengths differ.
-fn mac_eq(expected: &[u8], received: &[u8]) -> bool {
-    expected.len() == received.len() && openssl::memcmp::eq(expected, received)
-}
 
 /// RFC 7296 §2.14. `SK_d` seeds child-SA key material, `SK_a*`/`SK_e*` protect the SK payload in each direction,
 /// and `SK_p*` key the AUTH payloads.
@@ -215,6 +211,18 @@ impl Ikev2Session {
         self.inner().auth_i_pre_shared_key(id_i)
     }
 
+    /// Keys both final AUTH payloads with the MSK of an EAP method (RFC 7296 §2.16), or without one with SK_pi
+    /// and SK_pr.
+    pub fn set_eap_msk(&self, msk: Option<SecretSlice<u8>>) {
+        self.inner().eap_msk = msk;
+    }
+
+    /// What IKE_SA_INIT settled about signatures. By default AUTH method 14 is neither used nor accepted.
+    pub fn set_signature_policy(&self, policy: SignaturePolicy) {
+        self.inner().signature_policy = policy;
+    }
+
+    /// The digest an RSA key signs with in AUTH method 1, which does not name it. SHA-1 unless set.
     pub fn set_signature_digest(&self, digest: DigestType) {
         self.inner().signature_digest = digest;
     }
@@ -441,6 +449,8 @@ struct Ikev2SessionImpl {
     auth_key_pad: bool,
     fragmentation: bool,
     signature_digest: DigestType,
+    signature_policy: SignaturePolicy,
+    eap_msk: Option<SecretSlice<u8>>,
     esp_in: Arc<EspCryptMaterial>,
     esp_out: Arc<EspCryptMaterial>,
     lifetime: Duration,
@@ -498,6 +508,8 @@ impl Ikev2SessionImpl {
             auth_key_pad: true,
             fragmentation: false,
             signature_digest: DEFAULT_SIGNATURE_DIGEST,
+            signature_policy: SignaturePolicy::default(),
+            eap_msk: None,
             esp_in: Arc::default(),
             esp_out: Arc::default(),
             lifetime: Duration::default(),
@@ -872,7 +884,10 @@ impl Ikev2SessionImpl {
 
         Ok(AuthenticationPayload {
             auth_method: AuthMethod::SharedKeyMic,
-            data: self.auth_shared_key(&octets, &self.session_keys.sk_pi, self.auth_key_pad)?,
+            data: match &self.eap_msk {
+                Some(msk) => self.auth_shared_key(&octets, msk.expose_secret(), true)?,
+                None => self.auth_shared_key(&octets, &self.session_keys.sk_pi, self.auth_key_pad)?,
+            },
         })
     }
 
@@ -889,7 +904,7 @@ impl Ikev2SessionImpl {
         })
     }
 
-    /// RFC 7296 §3.8 method 1: RSASSA-PKCS1-v1_5 over the initiator's signed octets
+    /// The AUTH payload of a certificate login, with the method [`SignaturePolicy`] and the key allow.
     fn auth_i_signature(&self, id_i: &[u8]) -> anyhow::Result<AuthenticationPayload> {
         let certificate = self
             .client_cert
@@ -898,16 +913,20 @@ impl Ikev2SessionImpl {
 
         let octets = self.signed_octets_i(id_i)?;
 
+        let (scheme, auth) = signature::sign(
+            certificate.as_ref(),
+            &self.signature_policy,
+            self.signature_digest,
+            &octets,
+        )?;
+
         debug!(
-            "Signing AUTH with certificate '{}' and {:?}",
+            "Signed AUTH with certificate '{}', {:?} and {scheme:?}",
             certificate.subject_name(),
-            self.signature_digest
+            auth.auth_method,
         );
 
-        Ok(AuthenticationPayload {
-            auth_method: AuthMethod::RsaDigitalSignature,
-            data: certificate.sign(&self.signature_digest.digest_info(&octets)?)?,
-        })
+        Ok(auth)
     }
 
     fn verify_auth_r(
@@ -928,6 +947,17 @@ impl Ikev2SessionImpl {
             anyhow::ensure!(
                 mac_eq(&self.pre_shared_key_mic(&octets)?, &auth.data),
                 "Responder's pre-shared key AUTH does not match"
+            );
+            return Ok(());
+        }
+
+        if round == ResponderAuth::Final
+            && let Some(msk) = &self.eap_msk
+        {
+            anyhow::ensure!(
+                auth.auth_method == AuthMethod::SharedKeyMic
+                    && mac_eq(&self.auth_shared_key(&octets, msk.expose_secret(), true)?, &auth.data),
+                "Responder's AUTH is not keyed by the EAP MSK"
             );
             return Ok(());
         }
@@ -968,6 +998,15 @@ impl Ikev2SessionImpl {
                 }
 
                 anyhow::bail!("Responder's RSA AUTH signature does not verify");
+            }
+            AuthMethod::DigitalSignature
+            | AuthMethod::EcdsaSha256P256
+            | AuthMethod::EcdsaSha384P384
+            | AuthMethod::EcdsaSha512P521 => {
+                let certificate = certificates.first().context("No certificate to verify AUTH against")?;
+                let scheme = signature::verify(auth, &self.signature_policy, certificate, &octets)?;
+                debug!("Responder's AUTH signature verified with {scheme:?}");
+                Ok(())
             }
             other => anyhow::bail!("Unsupported AUTH method: {:?}", other),
         }

@@ -22,6 +22,11 @@ jobs:
         run: cargo clippy --target ${{ matrix.target }} --workspace --examples --tests -- -D warnings
       - name: Tests
         run: cargo test --target ${{ matrix.target }} --workspace --examples --tests
+      - name: PKCS#11 tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y softhsm2
+          cargo test --target ${{ matrix.target }} --test pkcs11 -- --ignored
 
     strategy:
       fail-fast: false

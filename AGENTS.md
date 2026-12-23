@@ -48,7 +48,8 @@ src/
   rfc1751.rs      key_to_english for the hybrid-auth word list
   transport.rs    IsakmpTransport<M>, CheckInformational; udp + tcpt impls
   ikev1/          codec, message, model, payload, service, session
-  ikev2/          codec, config, message, model, payload, service, session, eap
+  ikev2/          codec, config, message, model, payload, service, session, eap,
+                  md4, mschapv2, signature (AUTH signatures, RFC 7427)
 tests/            integration tests + binary fixtures (mm.bin, ip-udp-esp.bin)
 examples/         cp-ikev1.rs, cp-ikev2.rs — CLI clients against a live gateway
 ```
@@ -145,11 +146,14 @@ profile's exact payloads: do not update them without a live gateway run.
   `IsakmpTransport` (`Script`) that queues responses and records requests, and
   generates throwaway RSA certs with `openssl` for auth paths. Reuse that
   harness for new exchange logic.
-- `tests/strongswan.rs` logs in to a real strongSwan (PSK, RSA certificate, EAP-GTC),
+- `tests/strongswan.rs` logs in to a real strongSwan (PSK, RSA/ECDSA/Ed25519
+  certificates, EAP-GTC, EAP-MSCHAPv2),
   pings through the tunnel and rekeys it. The tests are `#[ignore]`d; run them with
   `tests/strongswan/run.sh`, which needs docker or podman (rootless works) and takes
   seconds once the image is built. A CI job of its own runs it. Run it after any
   change to `ikev2/` or `esp.rs`.
+- `tests/pkcs11.rs` signs with keys on a SoftHSM token. It is `#[ignore]`d too: install `softhsm2` and
+  run `cargo test --test pkcs11 -- --ignored`, after any change to `Pkcs11Certificate`.
 - Crypto is pinned to published test vectors (NIST for AES-GCM) where they
   exist.
 - The examples need a **live Check Point gateway** and are not exercised by CI
