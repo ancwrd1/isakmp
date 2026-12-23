@@ -14,7 +14,7 @@ use tokio::time::{Instant, error::Elapsed};
 use tracing::{debug, trace, warn};
 
 use crate::{
-    certs::{ClientCertificate, validate_peer_certificates},
+    certs::{ClientCertificate, find_by_key_hash, validate_peer_certificates},
     crypto::GroupType,
     ikev2::{
         eap::EapMessage,
@@ -37,6 +37,9 @@ use crate::{
     session::{IsakmpSession, OfficeMode},
     transport::IsakmpTransport,
 };
+
+/// Length of each CA key hash in a CERTREQ payload, a SHA-1 digest (RFC 7296 §3.7).
+const CERTREQ_HASH_LEN: usize = 20;
 
 /// The peer answered one of our requests with an error notify.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,6 +334,8 @@ impl Ikev2Service {
         }
         self.session.set_fragmentation(self.fragmentation && fragmentation);
 
+        self.log_certificate_requests(&response);
+
         trace!(
             "SPI_i: {:016x}, SPI_r: {:016x}",
             self.session.initiator_spi(),
@@ -350,6 +355,37 @@ impl Ikev2Service {
         );
 
         Ok(result)
+    }
+
+    /// Logs the CAs the gateway accepts client certificates from: a list of SHA-1 key hashes, RFC 7296 §3.7.
+    /// A live Check Point gateway sends one, that of its internal CA root.
+    ///
+    /// Diagnostic only. The identity is chosen by the caller, so there is nothing to select, and a CA that is
+    /// not in the local chain proves nothing: the chain may hold just the entity certificate.
+    fn log_certificate_requests(&self, response: &Ikev2Message) {
+        let certs = self.session.client_certificate().map(|certificate| certificate.certs());
+
+        for payload in &response.payloads {
+            let Payload::CertificateRequest(request) = payload else {
+                continue;
+            };
+
+            if request.encoding != CertificateEncoding::X509CertificateSignature {
+                debug!("Gateway requests a certificate with encoding {:?}", request.encoding);
+                continue;
+            }
+
+            for hash in request.data.chunks(CERTREQ_HASH_LEN) {
+                let ca = hex::encode(hash);
+                match certs.as_deref().map(|certs| find_by_key_hash(certs, hash)) {
+                    None => debug!("Gateway accepts client certificates from CA {ca}"),
+                    Some(Some(name)) => {
+                        debug!("Gateway accepts client certificates from CA {ca}, in our chain as '{name}'")
+                    }
+                    Some(None) => debug!("Gateway accepts client certificates from CA {ca}, not in our chain"),
+                }
+            }
+        }
     }
 
     fn parse_sa_init(&self, response: &Ikev2Message) -> anyhow::Result<(Ikev2SaProposal, Bytes, Bytes)> {
@@ -3435,6 +3471,36 @@ mod tests {
         };
 
         (identity, key, Bytes::from(certificate.to_der().unwrap()))
+    }
+
+    #[test]
+    fn test_certificate_request_hash_covers_the_whole_public_key_info() {
+        let (_, key, certificate) = machine_identity();
+        let hash = sha1(&key.public_key_to_der().unwrap());
+
+        let name = find_by_key_hash(std::slice::from_ref(&certificate), &hash).unwrap();
+        assert!(name.contains("workstation.example.com"), "{name}");
+
+        assert!(find_by_key_hash(&[certificate], &[0; CERTREQ_HASH_LEN]).is_none());
+    }
+
+    /// The CA hashes are a hint: one that is not in our chain, or a malformed list, must not stop the exchange.
+    #[tokio::test]
+    async fn test_sa_init_tolerates_any_certificate_request() {
+        for data in [&[0x04; 20][..], &[0x04; 27], &[]] {
+            let (identity, ..) = machine_identity();
+            let (mut service, _) = new_service_for(identity, |spi| {
+                let mut response = sa_init_response(spi, DhGroup::Modp1024, false);
+                response.payloads.push(Payload::CertificateRequest(CertificatePayload {
+                    encoding: CertificateEncoding::X509CertificateSignature,
+                    data: Bytes::copy_from_slice(data),
+                }));
+                vec![response]
+            });
+
+            service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+            assert!(service.session.is_keyed());
+        }
     }
 
     /// A service carrying a machine certificate, with IKE_SA_INIT behind it.

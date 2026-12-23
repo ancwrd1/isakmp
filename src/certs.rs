@@ -18,6 +18,7 @@ use openssl::{
     pkcs12::Pkcs12,
     pkey::{PKey, Private},
     rsa::Padding,
+    sha::sha1,
     stack::Stack,
     x509::{X509, X509NameRef, X509StoreContext, store::X509StoreBuilder},
 };
@@ -224,6 +225,21 @@ pub trait ClientCertificate {
     fn certs(&self) -> Vec<Bytes>;
 
     fn sign(&self, data: &[u8]) -> anyhow::Result<Bytes>;
+}
+
+/// The subject name of the certificate in `certs` whose key is the one a CERTREQ hash stands for: the SHA-1
+/// of the whole DER SubjectPublicKeyInfo (RFC 7296 §3.7), not just of the key bits as a subject key
+/// identifier usually is.
+pub(crate) fn find_by_key_hash(certs: &[Bytes], hash: &[u8]) -> Option<String> {
+    certs
+        .iter()
+        .filter_map(|cert| from_der_or_pem(cert).ok())
+        .find(|cert| {
+            cert.public_key()
+                .and_then(|key| key.public_key_to_der())
+                .is_ok_and(|spki| sha1(&spki) == hash)
+        })
+        .map(|cert| format_x509_name(cert.subject_name()))
 }
 
 fn format_x509_name(name: &X509NameRef) -> String {
