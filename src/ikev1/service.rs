@@ -108,9 +108,9 @@ impl Expected {
 }
 
 /// Runs the exchanges of an [`Ikev1Session`] with a Check Point gateway, one phase at a time and in this order:
-/// [`do_sa_proposal`](Self::do_sa_proposal), [`do_key_exchange`](Self::do_key_exchange),
-/// [`do_identity_protection`](Self::do_identity_protection), [`send_attribute`](Self::send_attribute) for each factor
-/// the gateway asks for, [`send_om_request`](Self::send_om_request) and [`do_esp_proposal`](Self::do_esp_proposal).
+/// [`propose_sa`](Self::propose_sa), [`exchange_keys`](Self::exchange_keys),
+/// [`exchange_identities`](Self::exchange_identities), [`send_attribute`](Self::send_attribute) for each factor
+/// the gateway asks for, [`send_om_request`](Self::send_om_request) and [`propose_esp`](Self::propose_esp).
 ///
 /// Then the ESP keys are in the session, and what the gateway sends on its own comes from
 /// [`poll_request`](Self::poll_request).
@@ -727,7 +727,7 @@ impl Ikev1Service {
     }
 
     /// The first exchange of main mode: agrees on the algorithms of the IKE SA, which is to last for `lifetime`.
-    pub async fn do_sa_proposal(&mut self, lifetime: Duration) -> Result<SaProposal> {
+    pub async fn propose_sa(&mut self, lifetime: Duration) -> Result<SaProposal> {
         debug!("Begin SA proposal");
 
         let request = self.build_ike_sa(lifetime)?;
@@ -846,7 +846,7 @@ impl Ikev1Service {
 
     /// The second exchange of main mode: Diffie-Hellman, after which the session has its keys. The addresses go in
     /// the NAT detection payloads.
-    pub async fn do_key_exchange(&mut self, local_ip: Ipv4Addr, gateway_ip: Ipv4Addr) -> Result<()> {
+    pub async fn exchange_keys(&mut self, local_ip: Ipv4Addr, gateway_ip: Ipv4Addr) -> Result<()> {
         debug!("Begin key exchange");
 
         let request = self.build_ke(local_ip, gateway_ip)?;
@@ -901,7 +901,7 @@ impl Ikev1Service {
     /// The last exchange of main mode: identifies both sides and verifies the gateway's signature and certificate.
     ///
     /// Returns the Message ID and, if the request has `with_mfa`, the gateway's first question.
-    pub async fn do_identity_protection(
+    pub async fn exchange_identities(
         &mut self,
         identity_request: IdentityRequest,
     ) -> Result<(Option<AttributesPayload>, u32)> {
@@ -1046,7 +1046,7 @@ impl Ikev1Service {
 
     /// Quick mode: agrees on a child SA for `ipaddr`, our address in the tunnel, and installs its keys in the
     /// session. Run it again to replace the child SA. Returns the attributes the gateway chose.
-    pub async fn do_esp_proposal(&mut self, ipaddr: Ipv4Addr, lifetime: Duration) -> Result<Vec<DataAttribute>> {
+    pub async fn propose_esp(&mut self, ipaddr: Ipv4Addr, lifetime: Duration) -> Result<Vec<DataAttribute>> {
         let spi_i: u32 = random();
         let nonce_i = Bytes::copy_from_slice(&random::<[u8; 32]>());
 
@@ -1159,7 +1159,7 @@ impl Ikev1Service {
 
     /// Answers a quick mode the peer started to replace the child SA (RFC 2409 §5.5), returning the
     /// attributes of the transform taken from its proposal.
-    pub async fn respond_esp_proposal(&mut self, request: Ikev1Message) -> Result<Vec<DataAttribute>> {
+    pub async fn accept_esp(&mut self, request: Ikev1Message) -> Result<Vec<DataAttribute>> {
         ensure!(
             request.exchange_type == ExchangeType::Quick,
             "Not a quick mode request: {:?}",
@@ -1654,7 +1654,7 @@ mod tests {
         }));
 
         let request = peer_quick_mode(&service, 0x3c3c62df);
-        let attributes = service.respond_esp_proposal(request).await.unwrap();
+        let attributes = service.accept_esp(request).await.unwrap();
 
         assert_eq!(attributes, esp_transform(2, EspAuthAlgorithm::HmacSha256v2).attributes);
 
@@ -1697,7 +1697,7 @@ mod tests {
         let mut request = peer_quick_mode(&service, 5);
         request.payloads[0] = Payload::Hash(BasicPayload::new(Bytes::from_static(&[0; 32])));
 
-        assert!(service.respond_esp_proposal(request).await.is_err());
+        assert!(service.accept_esp(request).await.is_err());
         assert!(script.sent.lock().unwrap().is_empty());
     }
 }

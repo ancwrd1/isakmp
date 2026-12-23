@@ -212,7 +212,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut service = Ikev2Service::new(transport, session.clone(), Ikev2Config::check_point())?;
 
-    let sa_init = service.do_sa_init(local, gateway).await?;
+    let sa_init = service.init_ike_sa(local, gateway).await?;
 
     println!(
         "IKE SA established with {}, local NAT: {}, remote NAT: {}",
@@ -222,7 +222,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let mut step = service
-        .do_auth(Ikev2AuthRequest {
+        .authenticate(Ikev2AuthRequest {
             username,
             auth_blob: cp_auth_blob(&args.realm),
             machine_name: args.machine_name,
@@ -250,11 +250,11 @@ async fn main() -> anyhow::Result<()> {
                     let Ok(Some(password)) = tokio::time::timeout(Duration::from_secs(120), rx.recv()).await else {
                         anyhow::bail!("Timeout while acquiring password!");
                     };
-                    step = service.step(Bytes::from(password.into_bytes())).await?;
+                    step = service.answer_challenge(Bytes::from(password.into_bytes())).await?;
                 } else {
                     let answer = prompt(if text.is_empty() { "Password: " } else { &text })?;
 
-                    step = service.step(Bytes::from(answer.into_bytes())).await?;
+                    step = service.answer_challenge(Bytes::from(answer.into_bytes())).await?;
                 }
             }
             Ikev2Step::Done(result) => break result,

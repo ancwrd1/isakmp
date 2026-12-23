@@ -117,9 +117,9 @@ pub struct SaInitResult {
     pub notifies: Vec<NotifyPayload>,
 }
 
-/// Runs the exchanges of an [`Ikev2Session`]: [`do_sa_init`](Self::do_sa_init), then [`do_auth`](Self::do_auth) and
-/// [`step`](Self::step) for as long as the gateway has questions. After that the keys of the child SA are in the
-/// session.
+/// Runs the exchanges of an [`Ikev2Session`]: [`init_ike_sa`](Self::init_ike_sa), then
+/// [`authenticate`](Self::authenticate) and [`answer_challenge`](Self::answer_challenge) for as long as the gateway has
+/// questions. After that the keys of the child SA are in the session.
 ///
 /// While the tunnel is up, the caller passes what [`poll_request`](Self::poll_request) returns to
 /// [`handle_request`](Self::handle_request), and replaces the SAs before they expire.
@@ -263,7 +263,7 @@ impl Ikev2Service {
     ///
     /// If the result calls for UDP encapsulation and the gateway was reached on port 500, it expects us on port 4500
     /// from here on (RFC 7296 §2.23).
-    pub async fn do_sa_init(&mut self, local: SocketAddrV4, gateway: SocketAddrV4) -> Result<SaInitResult> {
+    pub async fn init_ike_sa(&mut self, local: SocketAddrV4, gateway: SocketAddrV4) -> Result<SaInitResult> {
         debug!("Begin IKE_SA_INIT");
 
         self.local_address = Some(*local.ip());
@@ -642,7 +642,7 @@ impl AuthPrompt {
     }
 
     /// The method's data. EAP-GTC defines it as text to display. For EAP-MSCHAPv2 it is binary, and the answer to
-    /// give [`Ikev2Service::step`] is the password.
+    /// give [`Ikev2Service::answer_challenge`] is the password.
     pub fn data(&self) -> &Bytes {
         &self.eap.data
     }
@@ -788,11 +788,11 @@ impl Retransmission {
 
 impl Ikev2Service {
     /// Logs in (RFC 7296 §1.2), with whatever the session's [`Identity`](crate::model::Identity) is, and sets up the
-    /// first child SA. Call it after [`do_sa_init`](Self::do_sa_init).
+    /// first child SA. Call it after [`init_ike_sa`](Self::init_ike_sa).
     ///
     /// A login with a password, or with a machine certificate, goes on with questions to be answered with
-    /// [`step`](Self::step).
-    pub async fn do_auth(&mut self, request: Ikev2AuthRequest) -> Result<Ikev2Step> {
+    /// [`answer_challenge`](Self::answer_challenge).
+    pub async fn authenticate(&mut self, request: Ikev2AuthRequest) -> Result<Ikev2Step> {
         debug!("Begin IKE_AUTH");
 
         ensure!(self.session.is_keyed(), InvalidInput, "IKE_AUTH before IKE_SA_INIT");
@@ -1109,8 +1109,8 @@ impl Ikev2Service {
         Ok(())
     }
 
-    /// Answers the question that [`do_auth`](Self::do_auth) or the last `step` returned.
-    pub async fn step(&mut self, answer: Bytes) -> Result<Ikev2Step> {
+    /// Answers the question that [`authenticate`](Self::authenticate) or the last `answer_challenge` returned.
+    pub async fn answer_challenge(&mut self, answer: Bytes) -> Result<Ikev2Step> {
         let (auth, pending) = self
             .auth
             .as_mut()
@@ -2819,7 +2819,7 @@ mod tests {
         let (mut service, script, retransmissions) = new_lossy_service(3);
         let started = Instant::now();
 
-        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
 
         assert!(service.session.is_keyed());
         assert_eq!(script.requests().len(), 1);
@@ -2833,7 +2833,7 @@ mod tests {
         let (mut service, _, retransmissions) = new_lossy_service(usize::MAX);
         let started = Instant::now();
 
-        let error = service.do_sa_init(LOCAL, GATEWAY).await.unwrap_err();
+        let error = service.init_ike_sa(LOCAL, GATEWAY).await.unwrap_err();
 
         assert!(error.kind() == ErrorKind::Timeout);
         assert_eq!(*retransmissions.lock().unwrap(), 3);
@@ -2853,7 +2853,7 @@ mod tests {
         };
         let mut service = Ikev2Service::new(Box::new(transport), service.session, Ikev2Config::check_point()).unwrap();
 
-        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
         service
             .session
             .set_sa_init_octets(false, Bytes::from_static(b"IKE_SA_INIT request octets"));
@@ -2880,7 +2880,7 @@ mod tests {
             ],
         ));
 
-        let step = service.do_auth(auth_request()).await.unwrap();
+        let step = service.authenticate(auth_request()).await.unwrap();
 
         assert!(matches!(step, Ikev2Step::NeedsChallenge(_)));
         // IKE_SA_INIT and IKE_AUTH, each sent once by the service; the rest went through retransmit
@@ -2895,7 +2895,7 @@ mod tests {
         let (mut service, _, retransmissions) = lossy_authenticated_service(0, usize::MAX).await;
         let started = Instant::now();
 
-        let error = service.do_auth(auth_request()).await.unwrap_err();
+        let error = service.authenticate(auth_request()).await.unwrap_err();
 
         assert!(error.kind() == ErrorKind::Timeout);
         assert_eq!(*retransmissions.lock().unwrap(), 3);
@@ -2916,10 +2916,13 @@ mod tests {
                 eap(EapCode::Request, Some(EapType::GenericTokenCard), b"Password:"),
             ],
         ));
-        service.do_auth(auth_request()).await.unwrap();
+        service.authenticate(auth_request()).await.unwrap();
 
         let started = Instant::now();
-        let error = service.step(Bytes::from_static(b"secret")).await.unwrap_err();
+        let error = service
+            .answer_challenge(Bytes::from_static(b"secret"))
+            .await
+            .unwrap_err();
 
         assert!(error.kind() == ErrorKind::Timeout);
         assert_eq!(*retransmissions.lock().unwrap(), 0);
@@ -3024,7 +3027,7 @@ mod tests {
     async fn test_sa_init_keys_the_session() {
         let (mut service, script) = new_service(|spi| vec![sa_init_response(spi, DhGroup::Modp1024, false)]);
 
-        let result = service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        let result = service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
 
         assert!(service.session.is_keyed());
         assert_eq!(service.session.responder_spi(), RESPONDER_SPI);
@@ -3081,7 +3084,7 @@ mod tests {
             ]
         });
 
-        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
         assert!(service.session.is_keyed());
 
         let requests = script.requests();
@@ -3116,7 +3119,7 @@ mod tests {
             ]
         });
 
-        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
 
         assert!(service.session.is_keyed());
         assert_eq!(service.session.dh_group(), GroupType::Oakley14);
@@ -3155,7 +3158,7 @@ mod tests {
             ]
         });
 
-        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
 
         assert!(service.session.is_keyed());
         assert_eq!(service.session.dh_group(), GroupType::Oakley2);
@@ -3178,7 +3181,7 @@ mod tests {
     async fn test_sa_init_rejects_a_responder_that_wants_the_offered_group() {
         let (mut service, script) = new_service(|spi| vec![invalid_ke(spi, 2)]);
 
-        let err = service.do_sa_init(LOCAL, GATEWAY).await.unwrap_err().to_string();
+        let err = service.init_ike_sa(LOCAL, GATEWAY).await.unwrap_err().to_string();
 
         assert!(err.contains("D-H group 2"), "{err}");
         assert_eq!(script.requests().len(), 1);
@@ -3192,7 +3195,7 @@ mod tests {
                 .collect()
         });
 
-        let err = service.do_sa_init(LOCAL, GATEWAY).await.unwrap_err().to_string();
+        let err = service.init_ike_sa(LOCAL, GATEWAY).await.unwrap_err().to_string();
 
         assert!(err.contains("did not settle"), "{err}");
         assert_eq!(script.requests().len(), MAX_SA_INIT_ATTEMPTS);
@@ -3204,7 +3207,7 @@ mod tests {
         // to, and our own address matched
         let (mut service, _script) = new_service(|spi| vec![sa_init_response(spi, DhGroup::Modp1024, true)]);
 
-        let result = service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        let result = service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
         assert!(result.remote_nat);
         assert!(!result.local_nat);
 
@@ -3219,7 +3222,7 @@ mod tests {
             vec![scripted]
         });
 
-        let result = service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        let result = service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
         assert!(!result.remote_nat);
     }
 
@@ -3233,7 +3236,7 @@ mod tests {
 
         // offered, but a gateway that does not echo it leaves fragmentation off
         let (mut service, script) = new_service(|spi| vec![sa_init_response(spi, DhGroup::Modp1024, false)]);
-        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
         assert!(offered(&script.requests()[0]));
         assert!(!service.session.fragmentation());
 
@@ -3247,13 +3250,13 @@ mod tests {
         };
 
         let (mut service, _script) = new_service(echoing);
-        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
         assert!(service.session.fragmentation());
 
         // switched off, it is neither offered nor taken up
         let (mut service, script) = new_service(echoing);
         service.config.fragmentation = false;
-        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
         assert!(!offered(&script.requests()[0]));
         assert!(!service.session.fragmentation());
     }
@@ -3270,7 +3273,7 @@ mod tests {
             )]
         });
 
-        let err = service.do_sa_init(LOCAL, GATEWAY).await.unwrap_err().to_string();
+        let err = service.init_ike_sa(LOCAL, GATEWAY).await.unwrap_err().to_string();
         assert!(err.contains("NoProposalChosen"), "{err}");
         assert!(!service.session.is_keyed());
     }
@@ -3292,7 +3295,7 @@ mod tests {
 
         // the second cookie is not answered again: it is not an error notify,
         // so it falls through to the proposal parse and fails there
-        assert!(service.do_sa_init(LOCAL, GATEWAY).await.is_err());
+        assert!(service.init_ike_sa(LOCAL, GATEWAY).await.is_err());
         assert!(!service.session.is_keyed());
     }
 
@@ -3407,7 +3410,7 @@ mod tests {
             vec![scripted]
         });
 
-        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
 
         let keys = service.session.session_keys();
         assert_eq!(keys.sk_ei.len(), 32, "AES-256, not the AES-192 listed first");
@@ -3436,7 +3439,7 @@ mod tests {
             vec![scripted]
         });
 
-        let err = service.do_sa_init(LOCAL, GATEWAY).await.unwrap_err().to_string();
+        let err = service.init_ike_sa(LOCAL, GATEWAY).await.unwrap_err().to_string();
         assert!(err.contains("no PRF transform we offered"), "{err}");
     }
 
@@ -3466,7 +3469,7 @@ mod tests {
             vec![scripted]
         });
 
-        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
         assert!(service.session.is_keyed());
         assert_eq!(service.session.dh_group(), GroupType::Oakley2);
 
@@ -3485,7 +3488,7 @@ mod tests {
             vec![scripted]
         });
 
-        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
         assert!(service.session.is_keyed());
         assert_eq!(service.session.session_keys().sk_ei.len(), 32);
     }
@@ -3506,7 +3509,7 @@ mod tests {
             vec![scripted]
         });
 
-        let err = service.do_sa_init(LOCAL, GATEWAY).await.unwrap_err().to_string();
+        let err = service.init_ike_sa(LOCAL, GATEWAY).await.unwrap_err().to_string();
         assert!(err.contains("64 bytes"), "{err}");
         assert!(!service.session.is_keyed());
     }
@@ -3527,7 +3530,7 @@ mod tests {
             vec![scripted]
         });
 
-        let err = service.do_sa_init(LOCAL, GATEWAY).await.unwrap_err().to_string();
+        let err = service.init_ike_sa(LOCAL, GATEWAY).await.unwrap_err().to_string();
         assert!(err.contains("KE payload is for"), "{err}");
     }
     const OFFICE_IP: Ipv4Addr = Ipv4Addr::new(172, 16, 10, 2);
@@ -3544,7 +3547,7 @@ mod tests {
     async fn authenticated_service() -> (Ikev2Service, Script) {
         let (mut service, script) = new_service(|spi| vec![sa_init_response(spi, DhGroup::Modp1024, false)]);
 
-        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
 
         service
             .session
@@ -3773,7 +3776,7 @@ mod tests {
         script.push(ike_auth_response(&service, 2, vec![eap(EapCode::Success, None, b"")]));
         script.push(ike_auth_response(&service, 3, final_payloads(&service)));
 
-        let step = service.do_auth(auth_request()).await.unwrap();
+        let step = service.authenticate(auth_request()).await.unwrap();
 
         let Ikev2Step::NeedsChallenge(prompt) = step else {
             panic!("expected a challenge, got {step:?}");
@@ -3781,7 +3784,7 @@ mod tests {
         assert_eq!(prompt.eap_type(), Some(EapType::GenericTokenCard));
         assert_eq!(prompt.data(), &Bytes::from_static(b"Enter your password"));
 
-        let step = service.step(Bytes::from_static(b"s3cret!!")).await.unwrap();
+        let step = service.answer_challenge(Bytes::from_static(b"s3cret!!")).await.unwrap();
 
         let Ikev2Step::Done(result) = step else {
             panic!("expected the exchange to finish, got {step:?}");
@@ -3920,16 +3923,16 @@ mod tests {
         script.push(ike_auth_response(&service, 3, vec![eap(EapCode::Success, None, b"")]));
         script.push(ike_auth_response(&service, 4, final_payloads(&service)));
 
-        let step = service.do_auth(auth_request()).await.unwrap();
+        let step = service.authenticate(auth_request()).await.unwrap();
         assert!(matches!(step, Ikev2Step::NeedsChallenge(_)));
 
-        let step = service.step(Bytes::from_static(b"password")).await.unwrap();
+        let step = service.answer_challenge(Bytes::from_static(b"password")).await.unwrap();
         let Ikev2Step::NeedsChallenge(prompt) = step else {
             panic!("expected a second challenge, got {step:?}");
         };
         assert_eq!(prompt.data(), &Bytes::from_static(b"One-time code:"));
 
-        let step = service.step(Bytes::from_static(b"123456")).await.unwrap();
+        let step = service.answer_challenge(Bytes::from_static(b"123456")).await.unwrap();
         assert!(matches!(step, Ikev2Step::Done(_)));
 
         assert_eq!(script.requests().len(), 5);
@@ -3966,7 +3969,7 @@ mod tests {
             ],
         ));
 
-        let step = service.do_auth(auth_request()).await.unwrap();
+        let step = service.authenticate(auth_request()).await.unwrap();
         assert!(matches!(step, Ikev2Step::NeedsChallenge(_)));
 
         let requests = script.requests();
@@ -4002,7 +4005,7 @@ mod tests {
         ));
 
         service
-            .do_auth(Ikev2AuthRequest {
+            .authenticate(Ikev2AuthRequest {
                 username: String::new(),
                 ..auth_request()
             })
@@ -4035,10 +4038,10 @@ mod tests {
         ));
         script.push(ike_auth_response(&service, 2, vec![eap(EapCode::Failure, None, b"")]));
 
-        service.do_auth(auth_request()).await.unwrap();
+        service.authenticate(auth_request()).await.unwrap();
 
         let err = service
-            .step(Bytes::from_static(b"wrong"))
+            .answer_challenge(Bytes::from_static(b"wrong"))
             .await
             .unwrap_err()
             .to_string();
@@ -4061,7 +4064,7 @@ mod tests {
             ],
         ));
 
-        let err = service.do_auth(auth_request()).await.unwrap_err().to_string();
+        let err = service.authenticate(auth_request()).await.unwrap_err().to_string();
         assert_eq!(
             err,
             "EAP authentication failed: Unable to activate SecurID authentication"
@@ -4086,7 +4089,7 @@ mod tests {
             ],
         ));
 
-        let err = service.do_auth(auth_request()).await.unwrap_err();
+        let err = service.authenticate(auth_request()).await.unwrap_err();
         assert!(err.to_string().contains("RSA AUTH signature does not verify"), "{err}");
         assert_eq!(err.kind(), ErrorKind::Authentication);
     }
@@ -4113,7 +4116,7 @@ mod tests {
         let fingerprint = crate::rfc1751::key_to_english(cert_list.fingerprint()[0..16].try_into().unwrap()).join(" ");
 
         let err = service
-            .do_auth(Ikev2AuthRequest {
+            .authenticate(Ikev2AuthRequest {
                 certificate_validation: IkeCertificateValidation::Fingerprints(vec![fingerprint]),
                 ..auth_request()
             })
@@ -4146,7 +4149,7 @@ mod tests {
         ));
 
         let err = service
-            .do_auth(Ikev2AuthRequest {
+            .authenticate(Ikev2AuthRequest {
                 certificate_validation: IkeCertificateValidation::Fingerprints(vec!["ABE HAT".to_owned()]),
                 ..auth_request()
             })
@@ -4171,7 +4174,7 @@ mod tests {
             ))],
         ));
 
-        let err = service.do_auth(auth_request()).await.unwrap_err().to_string();
+        let err = service.authenticate(auth_request()).await.unwrap_err().to_string();
         assert!(err.contains("AuthenticationFailed"), "{err}");
     }
 
@@ -4237,7 +4240,7 @@ mod tests {
                 vec![response]
             });
 
-            service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+            service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
             assert!(service.session.is_keyed());
         }
     }
@@ -4249,7 +4252,7 @@ mod tests {
         let (mut service, script) =
             new_service_for(identity, |spi| vec![sa_init_response(spi, DhGroup::Modp1024, false)]);
 
-        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
 
         service
             .session
@@ -4287,13 +4290,13 @@ mod tests {
         script.push(ike_auth_response(&service, 3, vec![eap(EapCode::Success, None, b"")]));
         script.push(ike_auth_response(&service, 4, final_payloads(&service)));
 
-        let step = service.do_auth(machine_auth_request()).await.unwrap();
+        let step = service.authenticate(machine_auth_request()).await.unwrap();
         let Ikev2Step::NeedsChallenge(prompt) = step else {
             panic!("expected a challenge, got {step:?}");
         };
         assert_eq!(prompt.data(), &Bytes::from_static(b"Password:"));
 
-        let step = service.step(Bytes::from_static(b"s3cret!!")).await.unwrap();
+        let step = service.answer_challenge(Bytes::from_static(b"s3cret!!")).await.unwrap();
         assert!(matches!(step, Ikev2Step::Done(_)), "{step:?}");
 
         let requests = script.requests();
@@ -4398,7 +4401,11 @@ mod tests {
         // the user's round answered as if the login were finished, with no EAP
         script.push(ike_auth_response(&service, 2, final_payloads(&service)));
 
-        let err = service.do_auth(machine_auth_request()).await.unwrap_err().to_string();
+        let err = service
+            .authenticate(machine_auth_request())
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("user has not authenticated"), "{err}");
     }
 
@@ -4421,7 +4428,7 @@ mod tests {
             |spi| vec![sa_init_response(spi, DhGroup::Modp1024, false)],
         );
 
-        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
         service
             .session
             .set_sa_init_octets(false, Bytes::from_static(b"IKE_SA_INIT request octets"));
@@ -4443,7 +4450,7 @@ mod tests {
 
         script.push(ike_auth_response(&service, 1, payloads));
 
-        let step = service.do_auth(auth_request()).await.unwrap();
+        let step = service.authenticate(auth_request()).await.unwrap();
         let Ikev2Step::Done(result) = step else {
             panic!("expected the exchange to finish, got {step:?}");
         };
@@ -4493,7 +4500,7 @@ mod tests {
             ],
         ));
 
-        let err = service.do_auth(auth_request()).await.unwrap_err().to_string();
+        let err = service.authenticate(auth_request()).await.unwrap_err().to_string();
         assert!(err.contains("user has not authenticated"), "{err}");
     }
 
@@ -4501,12 +4508,12 @@ mod tests {
     async fn test_auth_needs_the_sa_to_be_keyed_and_a_pending_challenge() {
         let (mut service, _script) = new_service(|_| vec![]);
 
-        let err = service.do_auth(auth_request()).await.unwrap_err().to_string();
+        let err = service.authenticate(auth_request()).await.unwrap_err().to_string();
         assert!(err.contains("IKE_AUTH before IKE_SA_INIT"), "{err}");
 
         let (mut service, _script) = authenticated_service().await;
         let err = service
-            .step(Bytes::from_static(b"answer"))
+            .answer_challenge(Bytes::from_static(b"answer"))
             .await
             .unwrap_err()
             .to_string();
@@ -4547,8 +4554,8 @@ mod tests {
         script.push(ike_auth_response(service, 2, vec![eap(EapCode::Success, None, b"")]));
         script.push(ike_auth_response(service, 3, final_payloads(service)));
 
-        service.do_auth(auth_request()).await.unwrap();
-        service.step(Bytes::from_static(b"secret")).await.unwrap();
+        service.authenticate(auth_request()).await.unwrap();
+        service.answer_challenge(Bytes::from_static(b"secret")).await.unwrap();
     }
 
     fn child_sa_payloads() -> Vec<Payload> {
@@ -5282,8 +5289,8 @@ mod tests {
         script.push(ike_auth_response(&service, 2, vec![eap(EapCode::Success, None, b"")]));
         script.push(ike_auth_response(&service, 3, payloads));
 
-        service.do_auth(auth_request()).await.unwrap();
-        let Ikev2Step::Done(result) = service.step(Bytes::from_static(b"secret")).await.unwrap() else {
+        service.authenticate(auth_request()).await.unwrap();
+        let Ikev2Step::Done(result) = service.answer_challenge(Bytes::from_static(b"secret")).await.unwrap() else {
             panic!("expected the login to finish")
         };
 
@@ -5479,7 +5486,7 @@ mod tests {
 
         let (mut service, script) =
             new_service(|spi| vec![invalid_ke(spi, 14), sa_init_response(spi, DhGroup::Modp2048, false)]);
-        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
 
         let expected = |sa, ke| {
             [
@@ -5505,7 +5512,7 @@ mod tests {
     #[tokio::test]
     async fn test_check_point_password_auth_is_pinned() {
         let (mut service, script) = authenticated_service().await;
-        service.do_auth(auth_request()).await.unwrap_err();
+        service.authenticate(auth_request()).await.unwrap_err();
         assert_eq!(
             pinned(&script.requests()[1]),
             pinned_auth(&["IdentificationInitiator: 0b000000746573747573657200"], &[])
@@ -5517,7 +5524,7 @@ mod tests {
             username: String::new(),
             ..auth_request()
         };
-        service.do_auth(request).await.unwrap_err();
+        service.authenticate(request).await.unwrap_err();
         assert_eq!(
             pinned(&script.requests()[1]),
             pinned_auth(&["IdentificationInitiator: 010000000a000002"], &[])
@@ -5527,7 +5534,7 @@ mod tests {
     #[tokio::test]
     async fn test_check_point_machine_auth_is_pinned() {
         let (mut service, script, _key, _certificate) = machine_auth_service().await;
-        service.do_auth(machine_auth_request()).await.unwrap_err();
+        service.authenticate(machine_auth_request()).await.unwrap_err();
         assert_eq!(
             pinned(&script.requests()[1]),
             pinned_auth(
@@ -5555,7 +5562,7 @@ mod tests {
 
         let (mut service, script) =
             new_service_for(identity, |spi| vec![sa_init_response(spi, DhGroup::Modp1024, false)]);
-        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
         service
             .session
             .set_sa_init_octets(false, Bytes::from_static(b"IKE_SA_INIT request octets"));
@@ -5569,7 +5576,7 @@ mod tests {
     #[tokio::test]
     async fn test_check_point_user_certificate_auth_is_pinned() {
         let (mut service, script) = user_certificate_service().await;
-        service.do_auth(auth_request()).await.unwrap_err();
+        service.authenticate(auth_request()).await.unwrap_err();
         assert_eq!(
             pinned(&script.requests()[1]),
             pinned_auth(
@@ -5659,7 +5666,7 @@ mod tests {
         let (mut service, script) =
             new_service_for(identity, |spi| vec![sa_init_response(spi, DhGroup::Ecp256, false)]);
         service.config = standard_config();
-        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
         service
             .session
             .set_sa_init_octets(false, Bytes::from_static(b"request"));
@@ -5672,7 +5679,7 @@ mod tests {
     #[tokio::test]
     async fn test_standard_config_sends_no_check_point_payloads() {
         let (mut service, script) = standard_service(Identity::None).await;
-        service.do_auth(auth_request()).await.unwrap_err();
+        service.authenticate(auth_request()).await.unwrap_err();
 
         let requests = script.requests();
 
@@ -5715,7 +5722,7 @@ mod tests {
     async fn test_responder_identity_goes_before_the_signature() {
         let (identity, _, _) = machine_identity();
         let (mut service, script) = standard_service(identity).await;
-        service.do_auth(machine_auth_request()).await.unwrap_err();
+        service.authenticate(machine_auth_request()).await.unwrap_err();
 
         let types = script.requests()[1]
             .payloads
@@ -5750,7 +5757,7 @@ mod tests {
         let (mut service, script) = new_service(|spi| vec![invalid_ke(spi, 2)]);
         service.config = standard_config();
 
-        let err = service.do_sa_init(LOCAL, GATEWAY).await.unwrap_err().to_string();
+        let err = service.init_ike_sa(LOCAL, GATEWAY).await.unwrap_err().to_string();
 
         assert!(err.contains("not offered"), "{err}");
         assert_eq!(script.requests().len(), 1);
@@ -5825,12 +5832,12 @@ mod tests {
             };
 
             let (mut service, script) = standard_service(Identity::None).await;
-            service.do_auth(request.clone()).await.unwrap_err();
+            service.authenticate(request.clone()).await.unwrap_err();
             assert_eq!(certificate_request_of(&script.requests()[1]).unwrap(), &expected);
 
             // a Check Point gateway is not asked at all
             let (mut service, script) = authenticated_service().await;
-            service.do_auth(request).await.unwrap_err();
+            service.authenticate(request).await.unwrap_err();
             assert!(certificate_request_of(&script.requests()[1]).is_none());
         }
     }
@@ -5839,7 +5846,7 @@ mod tests {
     async fn test_user_certificate_login_asks_for_the_gateway_certificate() {
         let (mut service, script) = user_certificate_service().await;
         service.config = Ikev2Config::default();
-        service.do_auth(auth_request()).await.unwrap_err();
+        service.authenticate(auth_request()).await.unwrap_err();
         assert!(certificate_request_of(&script.requests()[1]).is_some());
     }
 
@@ -5851,7 +5858,7 @@ mod tests {
             ..auth_request()
         };
 
-        service.do_auth(request).await.unwrap_err();
+        service.authenticate(request).await.unwrap_err();
         assert_eq!(script.requests().len(), 1, "IKE_SA_INIT alone");
     }
 
@@ -5869,7 +5876,7 @@ mod tests {
         change(&mut payloads);
         script.push(ike_auth_response(&service, 1, payloads));
 
-        let result = service.do_auth(auth_request()).await;
+        let result = service.authenticate(auth_request()).await;
         (service, result)
     }
 
@@ -6082,7 +6089,7 @@ mod tests {
             certificate_validation: IkeCertificateValidation::TrustedIssuers(Vec::new()),
             ..auth_request()
         };
-        let result = service.do_auth(request).await;
+        let result = service.authenticate(request).await;
         (service, script, result)
     }
 
@@ -6152,7 +6159,7 @@ mod tests {
         for force_udp_encapsulation in [false, true] {
             let (mut service, script) = new_service(|spi| vec![sa_init_response(spi, DhGroup::Modp1024, false)]);
             service.config.force_udp_encapsulation = force_udp_encapsulation;
-            let result = service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+            let result = service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
 
             // what we detect ourselves stays true to the path
             assert!(!result.local_nat && !result.remote_nat);
@@ -6229,7 +6236,7 @@ mod tests {
             ));
             script.push(ike_auth_response(&service, 3, vec![mschapv2_challenge()]));
 
-            let step = service.do_auth(auth_request()).await.unwrap();
+            let step = service.authenticate(auth_request()).await.unwrap();
             let Ikev2Step::NeedsChallenge(prompt) = step else {
                 panic!("expected a challenge, got {step:?}")
             };
@@ -6276,7 +6283,7 @@ mod tests {
             });
             service.transport = Box::new(WaitingTransport(script.clone()));
 
-            let result = service.step(Bytes::from_static(b"password")).await;
+            let result = service.answer_challenge(Bytes::from_static(b"password")).await;
             let msk = server.await.unwrap();
 
             assert_eq!(sent_eap(&script, 5).data.as_ref(), [3]);
@@ -6327,8 +6334,11 @@ mod tests {
         for (message_id, reply) in (2..).zip(replies) {
             script.push(ike_auth_response(&service, message_id, vec![reply]));
         }
-        service.do_auth(auth_request()).await.unwrap();
-        let err = service.step(Bytes::from_static(b"password")).await.unwrap_err();
+        service.authenticate(auth_request()).await.unwrap();
+        let err = service
+            .answer_challenge(Bytes::from_static(b"password"))
+            .await
+            .unwrap_err();
         (script, err)
     }
 
@@ -6372,7 +6382,7 @@ mod tests {
         for message_id in 2..40 {
             script.push(ike_auth_response(&service, message_id, vec![notification()]));
         }
-        let err = service.do_auth(auth_request()).await.unwrap_err().to_string();
+        let err = service.authenticate(auth_request()).await.unwrap_err().to_string();
         assert!(err.contains("keeps sending"), "{err}");
         assert_eq!(script.requests().len(), 2 + MAX_AUTOMATIC_EAP_ANSWERS);
     }
@@ -6384,7 +6394,7 @@ mod tests {
             username: String::new(),
             ..auth_request()
         };
-        assert!(service.do_auth(request).await.is_err());
+        assert!(service.authenticate(request).await.is_err());
     }
 
     /// snx-rs answers the identity request itself.
@@ -6397,13 +6407,16 @@ mod tests {
         ] {
             let (mut service, script) = eap_service(eap(EapCode::Request, Some(eap_type), data)).await;
             service.config = Ikev2Config::check_point();
-            let step = service.do_auth(auth_request()).await.unwrap();
+            let step = service.authenticate(auth_request()).await.unwrap();
             let Ikev2Step::NeedsChallenge(prompt) = step else {
                 panic!("expected a challenge, got {step:?}")
             };
             assert_eq!(prompt.eap_type(), Some(eap_type));
 
-            service.step(Bytes::from_static(b"answer")).await.unwrap_err();
+            service
+                .answer_challenge(Bytes::from_static(b"answer"))
+                .await
+                .unwrap_err();
             assert_eq!(sent_eap(&script, 2).data.as_ref(), b"answer");
         }
     }
@@ -6437,13 +6450,13 @@ mod tests {
                 vec![response]
             });
             service.config = standard_config();
-            service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+            service.init_ike_sa(LOCAL, GATEWAY).await.unwrap();
             for response in [false, true] {
                 service
                     .session
                     .set_sa_init_octets(response, Bytes::from_static(b"octets"));
             }
-            service.do_auth(auth_request()).await.unwrap_err();
+            service.authenticate(auth_request()).await.unwrap_err();
 
             let requests = script.requests();
             let offer = requests[0].find_notify(NotifyType::SignatureHashAlgorithms).unwrap();

@@ -87,13 +87,13 @@ operation and an `inner()` helper that recovers from poisoning
 (`lock().unwrap_or_else(|e| e.into_inner())`). Keep new session methods in that
 shape rather than exposing the guard.
 
-`Ikev1Service` exposes the exchange one phase at a time (`do_sa_proposal`,
-`do_key_exchange`, `do_identity_protection`, `send_om_request`,
-`do_esp_proposal`, plus `poll_request` for what the gateway sends on its own).
+`Ikev1Service` exposes the exchange one phase at a time (`propose_sa`,
+`exchange_keys`, `exchange_identities`, `send_om_request`,
+`propose_esp`, plus `poll_request` for what the gateway sends on its own).
 IKEv1 has no response flag, so a reply is matched by exchange type and Message
 ID; anything else is set aside for `poll_request`. Our requests are
 retransmitted on UDP, but the replies to authentication factors are not. `Ikev2Service` cannot mirror it: IKE_AUTH absorbs auth, MFA,
-office mode and the child SA, so the API is `do_sa_init`, then `do_auth` driving
+office mode and the child SA, so the API is `init_ike_sa`, then `authenticate` driving
 a caller loop over `Ikev2Step::NeedsChallenge`, plus `rekey_child_sa`,
 `create_child_sa`, `rekey_ike_sa`, `check_liveness`, `renew_office_mode`,
 `poll_request`/`handle_request`. A rekey the peer starts is held to the same configuration as ours.

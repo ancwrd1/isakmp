@@ -109,7 +109,7 @@ impl Client {
         let mut service = Ikev2Service::new(Box::new(transport), session.clone(), config).unwrap();
 
         let local = SocketAddrV4::new(*local.ip(), local.port());
-        let result = service.do_sa_init(local, gateway).await.unwrap();
+        let result = service.init_ike_sa(local, gateway).await.unwrap();
         assert!(!result.local_nat && !result.remote_nat, "{result:?}");
         assert_eq!(result.udp_encapsulation, force);
 
@@ -123,7 +123,7 @@ impl Client {
 
     /// Runs an IKE_AUTH that needs no answers.
     async fn login(&mut self) -> AuthResult {
-        match self.service.do_auth(auth_request()).await.unwrap() {
+        match self.service.authenticate(auth_request()).await.unwrap() {
             Ikev2Step::Done(result) => *result,
             step => panic!("expected the login to finish, got {step:?}"),
         }
@@ -242,7 +242,7 @@ async fn test_pre_shared_key_with_cbc() {
 #[ignore = "needs a gateway, see tests/strongswan/run.sh"]
 async fn test_wrong_pre_shared_key_is_refused() {
     let mut client = Client::connect(pre_shared_key("another key"), config("psk@example.com")).await;
-    let err = client.service.do_auth(auth_request()).await.unwrap_err();
+    let err = client.service.authenticate(auth_request()).await.unwrap_err();
     assert!(err.to_string().contains("AuthenticationFailed"), "{err}");
     assert_eq!(err.kind(), ErrorKind::Authentication);
 }
@@ -302,7 +302,7 @@ async fn test_rsa_signature_the_gateway_does_not_allow() {
         ..config("rsa@example.com")
     };
     let mut client = Client::connect(identity, config).await;
-    let err = client.service.do_auth(auth_request()).await.unwrap_err();
+    let err = client.service.authenticate(auth_request()).await.unwrap_err();
     assert!(err.to_string().contains("AuthenticationFailed"), "{err}");
     assert_eq!(err.kind(), ErrorKind::Authentication);
 }
@@ -351,7 +351,7 @@ async fn mschapv2_challenge() -> Client {
         ..auth_request()
     };
 
-    let step = client.service.do_auth(request).await.unwrap();
+    let step = client.service.authenticate(request).await.unwrap();
     let Ikev2Step::NeedsChallenge(prompt) = step else {
         panic!("expected a challenge, got {step:?}")
     };
@@ -364,7 +364,11 @@ async fn mschapv2_challenge() -> Client {
 #[ignore = "needs a gateway, see tests/strongswan/run.sh"]
 async fn test_eap_mschapv2() {
     let mut client = mschapv2_challenge().await;
-    let step = client.service.step(Bytes::from("mschapv2 pässword")).await.unwrap();
+    let step = client
+        .service
+        .answer_challenge(Bytes::from("mschapv2 pässword"))
+        .await
+        .unwrap();
     let Ikev2Step::Done(result) = step else {
         panic!("expected the login to finish, got {step:?}")
     };
@@ -375,7 +379,7 @@ async fn test_eap_mschapv2() {
 #[ignore = "needs a gateway, see tests/strongswan/run.sh"]
 async fn test_wrong_eap_mschapv2_password_is_refused() {
     let mut client = mschapv2_challenge().await;
-    let err = client.service.step(Bytes::from("wrong")).await.unwrap_err();
+    let err = client.service.answer_challenge(Bytes::from("wrong")).await.unwrap_err();
     assert!(err.to_string().contains("wrong user name or password"), "{err}");
     assert_eq!(err.kind(), ErrorKind::Authentication);
 }
@@ -389,14 +393,18 @@ static PAM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn test_eap_gtc() {
     let mut client = Client::connect(Identity::None, config("gtc@example.com")).await;
 
-    let step = client.service.do_auth(auth_request()).await.unwrap();
+    let step = client.service.authenticate(auth_request()).await.unwrap();
     let Ikev2Step::NeedsChallenge(prompt) = step else {
         panic!("expected a challenge, got {step:?}")
     };
     assert_eq!(prompt.eap_type(), Some(EapType::GenericTokenCard));
 
     let pam = PAM.lock().await;
-    let step = client.service.step(Bytes::from_static(b"gtc password")).await.unwrap();
+    let step = client
+        .service
+        .answer_challenge(Bytes::from_static(b"gtc password"))
+        .await
+        .unwrap();
     drop(pam);
     let Ikev2Step::Done(result) = step else {
         panic!("expected the login to finish, got {step:?}")
@@ -408,11 +416,11 @@ async fn test_eap_gtc() {
 #[ignore = "needs a gateway, see tests/strongswan/run.sh"]
 async fn test_wrong_eap_gtc_password_is_refused() {
     let mut client = Client::connect(Identity::None, config("gtc@example.com")).await;
-    client.service.do_auth(auth_request()).await.unwrap();
+    client.service.authenticate(auth_request()).await.unwrap();
     let _pam = PAM.lock().await;
     let err = client
         .service
-        .step(Bytes::from_static(b"wrong"))
+        .answer_challenge(Bytes::from_static(b"wrong"))
         .await
         .unwrap_err()
         .to_string();
@@ -534,7 +542,7 @@ async fn test_gateway_identity_is_checked() {
             ..config(id)
         };
         let mut client = Client::connect(Identity::None, config).await;
-        let result = client.service.do_auth(auth_request()).await;
+        let result = client.service.authenticate(auth_request()).await;
         match result {
             Ok(_) => assert!(accepted, "{id} {id_r:?}"),
             Err(e) => {

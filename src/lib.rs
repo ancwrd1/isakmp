@@ -44,11 +44,11 @@
 //! };
 //!
 //! let mut service = Ikev2Service::new(Box::new(transport), session.clone(), config)?;
-//! service.do_sa_init(local, gateway).await?;
+//! service.init_ike_sa(local, gateway).await?;
 //!
 //! // a pre-shared key authenticates the gateway as well, so there is no certificate to validate
 //! let request = Ikev2AuthRequest::new(IkeCertificateValidation::None);
-//! if let Ikev2Step::Done(result) = service.do_auth(request).await? {
+//! if let Ikev2Step::Done(result) = service.authenticate(request).await? {
 //!     println!("Our address: {:?}", result.office_mode.map(|mode| mode.ip_address));
 //!     println!("Ciphers: {:?} and {:?}", session.esp_in().cipher, session.esp_out().cipher);
 //! }

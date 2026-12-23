@@ -1327,8 +1327,11 @@ mod tests {
         crypto::IcvLength,
         ikev2::{
             message::Ikev2Message,
-            model::{DhGroup, EncryptionAlgorithm, ExchangeType, Flags, PayloadType, PseudoRandomFunction},
-            payload::{IdentificationPayload, Payload},
+            model::{
+                ConfigurationAttributeType, DhGroup, EncryptionAlgorithm, ExchangeType, Flags, PayloadType,
+                PseudoRandomFunction,
+            },
+            payload::{ConfigurationAttribute, IdentificationPayload, Payload},
         },
         payload::{BasicPayload, PayloadLike},
     };
@@ -2450,7 +2453,7 @@ mod tests {
     }
 
     #[test]
-    fn test_debug_output_has_no_keys() {
+    fn test_debug_output_has_no_keys_or_cookies() {
         let material = EspCryptMaterial {
             sk_e: Bytes::from_static(b"secret key"),
             sk_a: Bytes::from_static(b"secret key"),
@@ -2460,7 +2463,20 @@ mod tests {
             data: b"secret key".to_vec(),
             hybrid_auth: false,
         };
-        for debug in [format!("{material:?}"), format!("{identity:?}")] {
+        let office_mode = OfficeMode {
+            ccc_session: "secret cookie".to_owned(),
+            ..office_mode()
+        };
+        let cookie = ConfigurationAttribute {
+            attribute_type: ConfigurationAttributeType::CccSessionCookie,
+            data: Bytes::from_static(b"secret cookie"),
+        };
+        for debug in [
+            format!("{material:?}"),
+            format!("{identity:?}"),
+            format!("{office_mode:?}"),
+            format!("{cookie:?}"),
+        ] {
             assert!(!debug.contains("secret") && !debug.contains("115"), "{debug}");
         }
     }

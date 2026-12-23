@@ -467,8 +467,8 @@ impl PayloadLike for AttributesPayload {
 }
 
 /// This is the one payload whose attributes carry credentials — the user
-/// password and the passcode of an office-mode exchange — so it redacts them
-/// rather than deriving `Debug`.
+/// password, the passcode and the session cookie of an office-mode exchange —
+/// so it redacts them rather than deriving `Debug`.
 impl fmt::Debug for AttributesPayload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         static REDACTED: DataAttribute = DataAttribute {

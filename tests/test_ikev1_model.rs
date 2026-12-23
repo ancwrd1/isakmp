@@ -69,7 +69,7 @@ fn known_values() {
 }
 
 #[test]
-fn passwords_are_redacted_in_debug() {
+fn credentials_are_redacted_in_debug() {
     let payload = AttributesPayload {
         attributes_payload_type: AttributesPayloadType::Reply,
         identifier: 1,
@@ -77,12 +77,14 @@ fn passwords_are_redacted_in_debug() {
             DataAttribute::long(ConfigAttributeType::UserName.into(), "alice".into()),
             DataAttribute::long(ConfigAttributeType::UserPassword.into(), "hunter2".into()),
             DataAttribute::long(ConfigAttributeType::Passcode.into(), "123456".into()),
+            DataAttribute::long(ConfigAttributeType::CccSessionId.into(), "cookie".into()),
         ],
     };
     let debug = format!("{payload:?}");
     assert!(debug.contains("alice"), "{debug}");
     assert!(!debug.contains("hunter2"), "{debug}");
     assert!(!debug.contains("123456"), "{debug}");
+    assert!(!debug.contains("cookie"), "{debug}");
 }
 
 /// Decoding and re-encoding the captured main-mode message must be byte for

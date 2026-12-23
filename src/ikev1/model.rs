@@ -397,7 +397,7 @@ registry! {
 pub(crate) fn is_sensitive_config_attribute(attribute_type: u16) -> bool {
     matches!(
         attribute_type.into(),
-        ConfigAttributeType::UserPassword | ConfigAttributeType::Passcode
+        ConfigAttributeType::UserPassword | ConfigAttributeType::Passcode | ConfigAttributeType::CccSessionId
     )
 }
 
@@ -492,7 +492,7 @@ pub struct EspProposal {
     pub peer_initiated: bool,
 }
 
-/// What [`Ikev1Service::do_identity_protection`](crate::ikev1::service::Ikev1Service::do_identity_protection) needs
+/// What [`Ikev1Service::exchange_identities`](crate::ikev1::service::Ikev1Service::exchange_identities) needs
 /// to identify the user and the gateway.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct IdentityRequest {

@@ -1,6 +1,6 @@
 //! The state of a tunnel as far as both IKE versions share it.
 
-use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{fmt, net::Ipv4Addr, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -33,7 +33,7 @@ pub struct EndpointData {
 }
 
 /// The address a gateway assigned, and what came with it. "Office mode" is Check Point's name for this.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OfficeMode {
     /// The session cookie of a Check Point gateway, empty for any other.
     pub ccc_session: String,
@@ -47,6 +47,19 @@ pub struct OfficeMode {
     pub dns: Vec<Ipv4Addr>,
     /// The domains those servers are for.
     pub domains: Vec<String>,
+}
+
+/// The session cookie is left out.
+impl fmt::Debug for OfficeMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OfficeMode")
+            .field("username", &self.username)
+            .field("ip_address", &self.ip_address)
+            .field("netmask", &self.netmask)
+            .field("dns", &self.dns)
+            .field("domains", &self.domains)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Surface shared by every IKE version. Anything specific to a version's key

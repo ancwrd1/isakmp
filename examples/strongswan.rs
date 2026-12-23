@@ -233,13 +233,13 @@ async fn main() -> anyhow::Result<()> {
     let transport = UdpTransport::with_esp_handler(socket.clone(), session.new_codec(), Some(handler));
     let mut service = Ikev2Service::new(Box::new(transport), session.clone(), config)?;
 
-    service.do_sa_init(local, gateway).await?;
-    let mut step = service.do_auth(request).await?;
+    service.init_ike_sa(local, gateway).await?;
+    let mut step = service.authenticate(request).await?;
     let result = loop {
         step = match step {
             Ikev2Step::NeedsChallenge(prompt) => {
                 println!("The gateway asks for {:?}", prompt.eap_type());
-                service.step(ask("Password")?.into()).await?
+                service.answer_challenge(ask("Password")?.into()).await?
             }
             Ikev2Step::Done(result) => break result,
         };

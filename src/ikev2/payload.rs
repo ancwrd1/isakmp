@@ -1,6 +1,7 @@
 //! IKEv2 payload structures per RFC 7296 §3.
 
 use std::{
+    fmt,
     io::{Cursor, Read},
     net::Ipv4Addr,
 };
@@ -801,12 +802,24 @@ impl PayloadLike for TrafficSelectorPayload {
 /// Configuration attribute, RFC 7296 §3.15.1. Note this is *not* the IKEv1
 /// attribute TLV: there is no inline short form, only a reserved bit and an
 /// explicit length.
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct ConfigurationAttribute {
     /// What the attribute is about.
     pub attribute_type: ConfigurationAttributeType,
     /// The value, empty in a request for any.
     pub data: Bytes,
+}
+
+/// The session cookie of a Check Point gateway is left out.
+impl fmt::Debug for ConfigurationAttribute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("ConfigurationAttribute");
+        debug.field("attribute_type", &self.attribute_type);
+        match self.attribute_type {
+            ConfigurationAttributeType::CccSessionCookie => debug.finish_non_exhaustive(),
+            _ => debug.field("data", &self.data).finish(),
+        }
+    }
 }
 
 impl ConfigurationAttribute {

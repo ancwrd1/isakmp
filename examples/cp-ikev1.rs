@@ -288,11 +288,11 @@ async fn main() -> anyhow::Result<()> {
 
     let mut service = Ikev1Service::new(transport, session)?;
 
-    let proposal = service.do_sa_proposal(Duration::from_secs(120)).await?;
+    let proposal = service.propose_sa(Duration::from_secs(120)).await?;
 
     println!("SA proposal: {proposal}");
 
-    service.do_key_exchange(my_addr, gateway_addr).await?;
+    service.exchange_keys(my_addr, gateway_addr).await?;
 
     let identity_request = IdentityRequest {
         auth_blob: cp_auth_blob(&cli.realm),
@@ -302,7 +302,7 @@ async fn main() -> anyhow::Result<()> {
         server_ip: Some(gateway_addr),
     };
 
-    if let (Some(mut auth_attrs), message_id) = service.do_identity_protection(identity_request).await? {
+    if let (Some(mut auth_attrs), message_id) = service.exchange_identities(identity_request).await? {
         let status = loop {
             auth_attrs = handle_auth_reply(&mut service, auth_attrs, message_id).await?;
             println!("{auth_attrs:#?}");
@@ -365,7 +365,7 @@ async fn main() -> anyhow::Result<()> {
         .map(|v| String::from_utf8_lossy(&v).into_owned())
         .unwrap_or_default();
 
-    let attributes = service.do_esp_proposal(ipv4addr, Duration::from_secs(60)).await?;
+    let attributes = service.propose_esp(ipv4addr, Duration::from_secs(60)).await?;
 
     println!("{attributes:#?}");
 
@@ -412,7 +412,7 @@ async fn main() -> anyhow::Result<()> {
 
     println!("OM reply: {om_reply:#?}");
 
-    let attributes = service.do_esp_proposal(ipv4addr, Duration::from_secs(60)).await?;
+    let attributes = service.propose_esp(ipv4addr, Duration::from_secs(60)).await?;
 
     println!("{attributes:#?}");
 
