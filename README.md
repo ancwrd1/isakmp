@@ -32,7 +32,7 @@ For Check Point gateways, `ikev1` adds IKEv1 and `tcpt` their TCP transport. Bot
 
 ## Security
 
-Validating the gateway's certificate is an explicit choice. Without it anyone on the path can pose as the gateway. The library has not been audited.
+Validating the gateway's certificate is an explicit choice. Without it anyone on the path can pose as the gateway. The library has not been audited. See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
 
 ## License
 

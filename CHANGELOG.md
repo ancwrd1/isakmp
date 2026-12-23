@@ -39,4 +39,5 @@ The first version for gateways other than Check Point's.
 
 ### Removed
 
+- The conversions of `DigestType` and `CipherType` to types of the `openssl` crate.
 - The `rfc1751` and `ikev2::signature` modules are private.

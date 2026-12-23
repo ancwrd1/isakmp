@@ -1,0 +1,27 @@
+name: Audit
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+  push:
+    paths: [Cargo.lock, .github/workflows/audit.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit
+        run: |
+          rustup update stable
+          rustup default stable
+          cargo install --locked cargo-audit
+      - name: Audit
+        run: cargo audit

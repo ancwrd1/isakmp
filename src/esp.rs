@@ -53,7 +53,7 @@ fn cbc_cipher(params: &EspCryptMaterial) -> Result<Cipher> {
     }
     check_key_len(params)?;
 
-    Ok(params.cipher.into())
+    Ok(params.cipher.cipher())
 }
 
 /// Cipher, key and salt for an AEAD SA. RFC 4106 §3 draws four octets of keying
@@ -67,7 +67,7 @@ fn aead_cipher(params: &EspCryptMaterial) -> Result<(Cipher, &[u8], &[u8])> {
 
     let (key, salt) = params.sk_e.split_at(params.cipher.key_len());
 
-    Ok((params.cipher.into(), key, salt))
+    Ok((params.cipher.cipher(), key, salt))
 }
 
 fn check_key_len(params: &EspCryptMaterial) -> Result<()> {
@@ -529,7 +529,7 @@ impl EspCodec {
         let auth = params.auth.context("ESP SA has no integrity algorithm")?;
 
         let key = PKey::hmac(&params.sk_a)?;
-        let mut signer = Signer::new(auth.digest.into(), &key)?;
+        let mut signer = Signer::new(auth.digest.message_digest(), &key)?;
 
         for part in parts {
             signer.update(part)?;

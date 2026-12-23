@@ -30,14 +30,14 @@ futures = { version = "0.3", optional = true }
 openssl = "0.10"
 async-trait = "0.1"
 tracing = "0.1"
-itertools = "0.16"
+itertools = { version = "0.16", optional = true }
 cryptoki = { version = "0.12", optional = true }
 serde = { version = "1", features = ["rc", "derive"] }
 rmp-serde = "1"
 pnet_packet = { version = "0.35", optional = true }
 pnet_macros = { version = "0.35", optional = true }
 pnet_macros_support = { version = "0.35", optional = true }
-ipnet = "2"
+ipnet = { version = "2", optional = true }
 secrecy = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 rustls-platform-verifier = { version = "0.7", optional = true }
@@ -51,6 +51,8 @@ security-framework = { version = "3", features = ["macos-12"] }
 
 [dev-dependencies]
 anyhow = "1"
+ipnet = "2"
+itertools = "0.16"
 socket2 = "0.6"
 opener = "0.9"
 secrecy = "0.10"
@@ -64,7 +66,7 @@ default = ["esp", "pkcs11", "platform-verifier"]
 # ESP encapsulation in user space
 esp = ["dep:pnet_macros", "dep:pnet_macros_support", "dep:pnet_packet"]
 # IKEv1, for Check Point gateways only
-ikev1 = []
+ikev1 = ["dep:ipnet", "dep:itertools"]
 # client certificates on PKCS#11 tokens
 pkcs11 = ["dep:cryptoki"]
 # validation of the gateway's certificate against the roots of the operating system

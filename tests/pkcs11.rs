@@ -26,7 +26,8 @@ use openssl::{
     hash::MessageDigest,
     nid::Nid,
     pkey::{Id, PKey, Private},
-    rsa::Rsa,
+    rsa::{Padding, Rsa},
+    sign::{RsaPssSaltlen, Verifier},
     x509::{X509, X509NameBuilder},
 };
 use secrecy::SecretString;
@@ -43,6 +44,28 @@ fn token_certificate(module: &Path, id: u8) -> Arc<dyn ClientCertificate + Send 
     };
     let session = Ikev2Session::new(identity, SessionType::Initiator).unwrap();
     session.client_certificate().unwrap()
+}
+
+fn verifies(scheme: SignatureScheme, key: &PKey<Private>, data: &[u8], signature: &[u8]) -> bool {
+    let digest = |digest| match digest {
+        DigestType::Sha256 => MessageDigest::sha256(),
+        DigestType::Sha384 => MessageDigest::sha384(),
+        DigestType::Sha512 => MessageDigest::sha512(),
+        other => panic!("{other:?} is not tested"),
+    };
+    let mut verifier = match scheme {
+        SignatureScheme::RsaPkcs1(hash) | SignatureScheme::Ecdsa(hash) => Verifier::new(digest(hash), key).unwrap(),
+        SignatureScheme::RsaPss(hash) => {
+            let mut verifier = Verifier::new(digest(hash), key).unwrap();
+            verifier.set_rsa_padding(Padding::PKCS1_PSS).unwrap();
+            verifier.set_rsa_pss_saltlen(RsaPssSaltlen::DIGEST_LENGTH).unwrap();
+            verifier.set_rsa_mgf1_md(digest(hash)).unwrap();
+            verifier
+        }
+        SignatureScheme::Ed25519 => Verifier::new_without_digest(key).unwrap(),
+        other => panic!("{other:?} is not tested"),
+    };
+    verifier.verify_oneshot(signature, data).unwrap()
 }
 
 fn certificate(cn: &str, key: &PKey<Private>) -> X509 {
@@ -181,7 +204,7 @@ fn test_token_signatures() {
         for scheme in schemes {
             assert!(token.supports(scheme), "{scheme:?} with {mechanisms:?}");
             let signature = token.sign(scheme, b"data").unwrap();
-            scheme.verify(key, None, b"data", &signature).unwrap();
+            assert!(verifies(scheme, key, b"data", &signature), "{scheme:?}");
         }
 
         // each has but its own kind of key
@@ -190,10 +213,14 @@ fn test_token_signatures() {
 
     // what IKEv1 does
     let token = token_certificate(&module, 1);
-    assert_eq!(
-        token.sign(SignatureScheme::RsaPkcs1Raw, b"hash").unwrap(),
-        SignatureScheme::RsaPkcs1Raw.sign(&rsa, b"hash").unwrap()
-    );
+    let signature = token.sign(SignatureScheme::RsaPkcs1Raw, b"hash").unwrap();
+    let mut signed = vec![0; rsa.size()];
+    let len = rsa
+        .rsa()
+        .unwrap()
+        .public_decrypt(&signature, &mut signed, Padding::PKCS1)
+        .unwrap();
+    assert_eq!(&signed[..len], b"hash");
     assert!(mechanisms.contains(&MechanismType::RSA_PKCS));
 
     std::fs::remove_dir_all(directory).unwrap();

@@ -69,7 +69,7 @@ impl DigestType {
 
     /// Full (untruncated) output length in bytes.
     pub fn hash_len(&self) -> usize {
-        MessageDigest::from(*self).size()
+        self.message_digest().size()
     }
 
     /// Truncated checksum length used by the IKEv2 integrity transforms:
@@ -116,7 +116,7 @@ impl DigestType {
             ],
         };
 
-        let mut hasher = Hasher::new((*self).into())?;
+        let mut hasher = Hasher::new(self.message_digest())?;
         hasher.update(data)?;
         let hash = hasher.finish()?;
 
@@ -152,7 +152,7 @@ pub enum SignatureScheme {
 
 impl SignatureScheme {
     /// Whether a key is of the kind this scheme is for, and large enough.
-    pub fn fits<T: HasPublic>(self, key: &PKeyRef<T>) -> bool {
+    pub(crate) fn fits<T: HasPublic>(self, key: &PKeyRef<T>) -> bool {
         match self {
             Self::RsaPkcs1Raw | Self::RsaPkcs1(_) => key.id() == Id::RSA,
             // RFC 8017 §9.1.1: the encoding holds the hash, the salt and two octets more
@@ -169,12 +169,14 @@ impl SignatureScheme {
         match self {
             Self::RsaPkcs1Raw | Self::Ed25519 => Ok(Bytes::copy_from_slice(data)),
             Self::RsaPkcs1(digest) => digest.digest_info(data),
-            Self::RsaPss(digest) | Self::Ecdsa(digest) => Ok(Bytes::copy_from_slice(&hash(digest.into(), data)?)),
+            Self::RsaPss(digest) | Self::Ecdsa(digest) => {
+                Ok(Bytes::copy_from_slice(&hash(digest.message_digest(), data)?))
+            }
         }
     }
 
     /// Signs `data`, hashing it first where the scheme does.
-    pub fn sign(self, key: &PKeyRef<Private>, data: &[u8]) -> Result<Bytes> {
+    pub(crate) fn sign(self, key: &PKeyRef<Private>, data: &[u8]) -> Result<Bytes> {
         let signature = match self {
             Self::RsaPkcs1Raw | Self::RsaPkcs1(_) => {
                 let mut buf = vec![0u8; key.size()];
@@ -185,13 +187,13 @@ impl SignatureScheme {
                 buf
             }
             Self::RsaPss(digest) => {
-                let mut signer = Signer::new(digest.into(), key)?;
+                let mut signer = Signer::new(digest.message_digest(), key)?;
                 signer.set_rsa_padding(Padding::PKCS1_PSS)?;
                 signer.set_rsa_pss_saltlen(RsaPssSaltlen::DIGEST_LENGTH)?;
-                signer.set_rsa_mgf1_md(digest.into())?;
+                signer.set_rsa_mgf1_md(digest.message_digest())?;
                 signer.sign_oneshot_to_vec(data)?
             }
-            Self::Ecdsa(digest) => Signer::new(digest.into(), key)?.sign_oneshot_to_vec(data)?,
+            Self::Ecdsa(digest) => Signer::new(digest.message_digest(), key)?.sign_oneshot_to_vec(data)?,
             Self::Ed25519 => Signer::new_without_digest(key)?.sign_oneshot_to_vec(data)?,
         };
 
@@ -199,7 +201,7 @@ impl SignatureScheme {
     }
 
     /// Verifies a signature, whose PSS salt has `salt_len` octets where that is not the length of the digest.
-    pub fn verify<T: HasPublic>(
+    pub(crate) fn verify<T: HasPublic>(
         self,
         key: &PKeyRef<T>,
         salt_len: Option<u8>,
@@ -211,16 +213,16 @@ impl SignatureScheme {
         let verified = match self {
             Self::RsaPkcs1Raw => bail!(Crypto, "A raw signature names no digest to verify it with"),
             Self::RsaPkcs1(digest) | Self::Ecdsa(digest) => {
-                Verifier::new(digest.into(), key)?.verify_oneshot(signature, data)
+                Verifier::new(digest.message_digest(), key)?.verify_oneshot(signature, data)
             }
             Self::RsaPss(digest) => {
-                let mut verifier = Verifier::new(digest.into(), key)?;
+                let mut verifier = Verifier::new(digest.message_digest(), key)?;
                 verifier.set_rsa_padding(Padding::PKCS1_PSS)?;
                 verifier.set_rsa_pss_saltlen(match salt_len {
                     Some(len) => RsaPssSaltlen::custom(len.into()),
                     None => RsaPssSaltlen::DIGEST_LENGTH,
                 })?;
-                verifier.set_rsa_mgf1_md(digest.into())?;
+                verifier.set_rsa_mgf1_md(digest.message_digest())?;
                 verifier.verify_oneshot(signature, data)
             }
             Self::Ed25519 => Verifier::new_without_digest(key)?.verify_oneshot(signature, data),
@@ -250,9 +252,9 @@ pub fn ecdsa_from_der(der: &[u8], len: usize) -> Result<Bytes> {
     Ok(raw.into())
 }
 
-impl From<DigestType> for MessageDigest {
-    fn from(value: DigestType) -> Self {
-        match value {
+impl DigestType {
+    pub(crate) fn message_digest(self) -> MessageDigest {
+        match self {
             DigestType::Md5 => MessageDigest::md5(),
             DigestType::Sha1 => MessageDigest::sha1(),
             DigestType::Sha256 => MessageDigest::sha256(),
@@ -401,11 +403,7 @@ impl CipherType {
 
     /// Length of the explicit IV carried in the message.
     pub fn iv_len(&self) -> usize {
-        if self.is_aead() {
-            8
-        } else {
-            Cipher::from(*self).block_size()
-        }
+        if self.is_aead() { 8 } else { self.cipher().block_size() }
     }
 
     /// Full nonce length expected by `encrypt_aead`/`decrypt_aead`: salt || IV.
@@ -415,7 +413,7 @@ impl CipherType {
 
     /// Length of the key proper, excluding any salt.
     pub fn key_len(&self) -> usize {
-        Cipher::from(*self).key_len()
+        self.cipher().key_len()
     }
 
     /// Number of octets of keying material to draw for this cipher: key || salt.
@@ -426,17 +424,13 @@ impl CipherType {
     /// Plaintext padding boundary. GCM is a stream mode, so RFC 7296 §3.14
     /// only requires 4-octet alignment there.
     pub fn block_size(&self) -> usize {
-        if self.is_aead() {
-            4
-        } else {
-            Cipher::from(*self).block_size()
-        }
+        if self.is_aead() { 4 } else { self.cipher().block_size() }
     }
 }
 
-impl From<CipherType> for Cipher {
-    fn from(value: CipherType) -> Self {
-        match value {
+impl CipherType {
+    pub(crate) fn cipher(self) -> Cipher {
+        match self {
             CipherType::Aes128Cbc => Cipher::aes_128_cbc(),
             CipherType::Aes192Cbc => Cipher::aes_192_cbc(),
             CipherType::Aes256Cbc => Cipher::aes_256_cbc(),
@@ -606,9 +600,9 @@ impl Crypto {
     pub fn with_parameters(digest: DigestType, cipher: CipherType, group: GroupType) -> Result<Self> {
         Ok(Self {
             kex: KeyExchange::generate(group)?,
-            digest: digest.into(),
-            prf_digest: digest.into(),
-            cipher: cipher.into(),
+            digest: digest.message_digest(),
+            prf_digest: digest.message_digest(),
+            cipher: cipher.cipher(),
             digest_type: digest,
             prf_type: digest,
             cipher_type: cipher,
@@ -625,7 +619,7 @@ impl Crypto {
 
     /// Override the PRF in place, see [`Crypto::with_prf`].
     pub fn set_prf(&mut self, prf: DigestType) {
-        self.prf_digest = prf.into();
+        self.prf_digest = prf.message_digest();
         self.prf_type = prf;
     }
 
@@ -636,14 +630,14 @@ impl Crypto {
     /// through [`Crypto::with_parameters`], which would generate a new one and
     /// invalidate the KE payload already on the wire.
     pub fn set_digest(&mut self, digest: DigestType) {
-        self.digest = digest.into();
+        self.digest = digest.message_digest();
         self.digest_type = digest;
     }
 
     /// Override the cipher, keeping the key exchange. See
     /// [`Crypto::set_digest`].
     pub fn set_cipher(&mut self, cipher: CipherType) {
-        self.cipher = cipher.into();
+        self.cipher = cipher.cipher();
         self.cipher_type = cipher;
     }
 
@@ -976,7 +970,7 @@ impl Crypto {
     pub fn verify_rsa_signature(&self, data: &[u8], signature: &[u8], cert: &[u8], digest: DigestType) -> Result<()> {
         let public_key = X509::from_der(cert)?.public_key()?;
 
-        let mut verifier = Verifier::new(digest.into(), &public_key)?;
+        let mut verifier = Verifier::new(digest.message_digest(), &public_key)?;
         verifier.update(data)?;
 
         verifier
@@ -1373,7 +1367,7 @@ mod tests {
             let len = rsa.private_encrypt(&info, &mut signature, Padding::PKCS1).unwrap();
             signature.truncate(len);
 
-            let mut verifier = Verifier::new(digest.into(), &key).unwrap();
+            let mut verifier = Verifier::new(digest.message_digest(), &key).unwrap();
             verifier.update(data).unwrap();
             assert!(verifier.verify(&signature).unwrap(), "{digest:?}");
         }
