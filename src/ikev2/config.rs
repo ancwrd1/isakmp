@@ -88,12 +88,16 @@ pub struct Ikev2Config {
     pub dh_groups: Vec<DhGroup>,
     /// Our identity. `None` takes it from the credentials: the certificate's subject, or the user name as a
     /// `KEY_ID`, or our address when there is no user name. In machine authentication it is the user's.
+    /// A gateway that matches certificates to identities wants the certificate's subject or an alternative name.
     pub id_i: Option<IdentificationPayload>,
     /// The identity we ask the responder to assume (RFC 7296 §1.2). It is sent, not checked against the answer.
     pub id_r: Option<IdentificationPayload>,
+    /// Our side of the tunnel, which the gateway may narrow.
     pub ts_i: Vec<TrafficSelector>,
+    /// The gateway's side of the tunnel, which it may narrow.
     pub ts_r: Vec<TrafficSelector>,
-    /// Attributes asked for in the CFG_REQUEST; when empty, none is sent.
+    /// Attributes asked for in the CFG_REQUEST; when empty, none is sent. A gateway without an address pool can
+    /// refuse the child SA with INTERNAL_ADDRESS_FAILURE when asked for an address, so leave it out there.
     pub config_request: Vec<ConfigurationAttributeType>,
     /// How long an exchange may take, retransmissions included.
     pub exchange_timeout: Duration,
@@ -191,6 +195,17 @@ impl Ikev2Config {
             !self.ts_i.is_empty() && !self.ts_r.is_empty(),
             "No traffic selectors for one of the sides"
         );
+
+        for selector in self.ts_i.iter().chain(&self.ts_r) {
+            anyhow::ensure!(
+                TrafficSelector::any_ipv4().contains(selector),
+                "Not a valid IPv4 traffic selector: {selector:?}"
+            );
+        }
+
+        for id in self.id_i.iter().chain(&self.id_r) {
+            id.validate().context("Invalid identity")?;
+        }
 
         for proposal in &self.ike_proposals {
             validate_ciphers(&proposal.encryption, &proposal.integrity).context("Invalid IKE proposal")?;
@@ -295,6 +310,14 @@ impl Ikev2Config {
         }
     }
 
+    /// Whether every selector is within one we offered, as narrowing must leave it (RFC 7296 §2.9).
+    pub(crate) fn offers_selectors(&self, initiator: bool, selectors: &[TrafficSelector]) -> bool {
+        let offered = if initiator { &self.ts_i } else { &self.ts_r };
+        selectors
+            .iter()
+            .all(|selector| offered.iter().any(|offer| offer.contains(selector)))
+    }
+
     fn config_attributes(&self) -> Vec<ConfigurationAttributeType> {
         let mut attributes = self.config_request.clone();
         if self.check_point.is_some() {
@@ -375,7 +398,7 @@ mod tests {
     #[test]
     fn test_unusable_offers_are_rejected() {
         type Break = fn(&mut Ikev2Config);
-        let cases: [(&str, Break); 10] = [
+        let cases: [(&str, Break); 12] = [
             ("no IKE proposal", |c| c.ike_proposals.clear()),
             ("no ESP proposal", |c| c.esp_proposals.clear()),
             ("no group", |c| c.dh_groups.clear()),
@@ -393,6 +416,10 @@ mod tests {
                     .encryption
                     .push((EncryptionAlgorithm::AesCbc, Some(32)))
             }),
+            ("reversed selector", |c| {
+                c.ts_i = vec![TrafficSelector::ipv4_range(Ipv4Addr::BROADCAST, Ipv4Addr::UNSPECIFIED)]
+            }),
+            ("malformed identity", |c| c.id_r = Some(IdentificationPayload::fqdn(""))),
             ("unsupported group", |c| c.dh_groups.push(DhGroup::Modp768)),
         ];
 

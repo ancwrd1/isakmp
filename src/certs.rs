@@ -227,6 +227,23 @@ pub trait ClientCertificate {
     fn sign(&self, data: &[u8]) -> anyhow::Result<Bytes>;
 }
 
+fn public_key_hash(cert: &X509) -> anyhow::Result<[u8; 20]> {
+    Ok(sha1(&cert.public_key()?.public_key_to_der()?))
+}
+
+/// The Certification Authority field of a CERTREQ for certificates issued by `roots`: the SHA-1 hashes of
+/// their public keys, concatenated (RFC 7296 §3.7).
+pub(crate) fn certificate_authority_hashes(roots: &[Bytes]) -> anyhow::Result<Bytes> {
+    let mut hashes = Vec::with_capacity(roots.len() * 20);
+    for root in roots {
+        let hash = from_der_or_pem(root)
+            .and_then(|cert| public_key_hash(&cert))
+            .context("Invalid trusted root certificate")?;
+        hashes.extend(hash);
+    }
+    Ok(hashes.into())
+}
+
 /// The subject name of the certificate in `certs` whose key is the one a CERTREQ hash stands for: the SHA-1
 /// of the whole DER SubjectPublicKeyInfo (RFC 7296 §3.7), not just of the key bits as a subject key
 /// identifier usually is.
@@ -234,11 +251,7 @@ pub(crate) fn find_by_key_hash(certs: &[Bytes], hash: &[u8]) -> Option<String> {
     certs
         .iter()
         .filter_map(|cert| from_der_or_pem(cert).ok())
-        .find(|cert| {
-            cert.public_key()
-                .and_then(|key| key.public_key_to_der())
-                .is_ok_and(|spki| sha1(&spki) == hash)
-        })
+        .find(|cert| public_key_hash(cert).is_ok_and(|key_hash| key_hash == hash))
         .map(|cert| format_x509_name(cert.subject_name()))
 }
 

@@ -14,7 +14,7 @@ use tokio::time::{Instant, error::Elapsed};
 use tracing::{debug, trace, warn};
 
 use crate::{
-    certs::{ClientCertificate, find_by_key_hash, validate_peer_certificates},
+    certs::{ClientCertificate, certificate_authority_hashes, find_by_key_hash, validate_peer_certificates},
     crypto::GroupType,
     ikev2::{
         config::{IkeProposal, Ikev2Config},
@@ -22,12 +22,13 @@ use crate::{
         message::Ikev2Message,
         model::{
             CertificateEncoding, ConfigurationAttributeType, ConfigurationType, DhGroup, EapCode, EapType,
-            EncryptionAlgorithm, ExchangeType, ExtendedSequenceNumbers, Flags, IdentificationType, Ikev2EspProposal,
-            Ikev2SaProposal, IntegrityAlgorithm, NotifyType, ProtocolId, TransformType,
+            EncryptionAlgorithm, ExchangeType, ExtendedSequenceNumbers, Flags, Ikev2EspProposal, Ikev2SaProposal,
+            IntegrityAlgorithm, NotifyType, ProtocolId, TransformType,
         },
         payload::{
-            CertificatePayload, DeletePayload, IdentificationPayload, KeyExchangePayload, NotifyPayload, Payload,
-            Proposal, SecurityAssociationPayload, TrafficSelector, TrafficSelectorPayload, Transform,
+            CertificatePayload, ConfigurationAttribute, DeletePayload, IdentificationPayload, KeyExchangePayload,
+            NotifyPayload, Payload, Proposal, SecurityAssociationPayload, TrafficSelector, TrafficSelectorPayload,
+            Transform,
         },
         session::{Ikev2Session, ResponderAuth},
     },
@@ -537,7 +538,11 @@ pub enum PeerRequest {
 
 #[derive(Debug, Clone)]
 pub struct AuthResult {
-    pub office_mode: OfficeMode,
+    /// The address the gateway assigned and what came with it. Always present with the Check Point extensions;
+    /// otherwise `None` when the gateway assigned no address.
+    pub office_mode: Option<OfficeMode>,
+    /// Every attribute of the CFG_REPLY; empty when there was none.
+    pub config_reply: Vec<ConfigurationAttribute>,
     pub ts_i: Vec<TrafficSelector>,
     pub ts_r: Vec<TrafficSelector>,
     pub notifies: Vec<NotifyPayload>,
@@ -607,29 +612,30 @@ impl Ikev2Service {
         let user_id = self.user_identity(&request.username);
 
         let id_i = match &client_auth {
-            ClientAuth::User(certificate) => self.config.id_i.clone().unwrap_or_else(|| IdentificationPayload {
-                id_type: IdentificationType::DerAsn1Dn,
-                data: certificate.subject(),
-            }),
+            ClientAuth::User(certificate) => self
+                .config
+                .id_i
+                .clone()
+                .unwrap_or_else(|| IdentificationPayload::dn(certificate.subject())),
             ClientAuth::Machine(_) => {
                 let machine_name = request
                     .machine_name
                     .as_deref()
                     .context("A machine certificate needs the machine name for IDi")?;
 
-                IdentificationPayload {
-                    id_type: IdentificationType::KeyId,
-                    data: Bytes::from(format!("{machine_name}$")),
-                }
+                IdentificationPayload::key_id(format!("{machine_name}$"))
             }
             ClientAuth::Password => user_id.clone(),
         };
 
         let esp_spi: u32 = random();
 
+        let certificate_request = self.build_certificate_request(&client_auth, &request.certificate_validation)?;
+
         let payloads = self.build_ike_auth(
             &client_auth,
             &id_i,
+            certificate_request,
             esp_spi,
             Bytes::from(request.auth_blob.into_bytes()),
         )?;
@@ -679,16 +685,10 @@ impl Ikev2Service {
         }
 
         match self.local_address {
-            Some(address) if username.is_empty() => IdentificationPayload {
-                id_type: IdentificationType::Ipv4Address,
-                data: Bytes::copy_from_slice(&address.octets()),
-            },
+            Some(address) if username.is_empty() => IdentificationPayload::ipv4(address),
             _ => {
                 let terminator = if self.config.check_point.is_some() { "\0" } else { "" };
-                IdentificationPayload {
-                    id_type: IdentificationType::KeyId,
-                    data: Bytes::from(format!("{username}{terminator}")),
-                }
+                IdentificationPayload::key_id(format!("{username}{terminator}"))
             }
         }
     }
@@ -710,30 +710,50 @@ impl Ikev2Service {
         self.continue_auth(response).await
     }
 
+    /// The CERTREQ for the gateway's certificate, naming the CAs we accept when they are our own choice. One
+    /// that names none asks for any certificate: strongSwan by default sends its own only when asked.
+    ///
+    /// Check Point gateways send theirs regardless, and their client asks in the machine round alone, naming no CA.
+    fn build_certificate_request(
+        &self,
+        client_auth: &ClientAuth,
+        validation: &IkeCertificateValidation,
+    ) -> anyhow::Result<Option<Payload>> {
+        let data = match (validation, client_auth) {
+            (_, ClientAuth::Machine(_)) if self.config.check_point.is_some() => Bytes::default(),
+            _ if self.config.check_point.is_some() => return Ok(None),
+            (IkeCertificateValidation::TrustedIssuers(roots), _) => certificate_authority_hashes(roots)?,
+            _ => Bytes::default(),
+        };
+
+        Ok(Some(Payload::CertificateRequest(CertificatePayload {
+            encoding: CertificateEncoding::X509CertificateSignature,
+            data,
+        })))
+    }
+
     fn build_ike_auth(
         &self,
         client_auth: &ClientAuth,
         id_i: &IdentificationPayload,
+        certificate_request: Option<Payload>,
         esp_spi: u32,
         auth_blob: Bytes,
     ) -> anyhow::Result<Vec<Payload>> {
         let mut payloads = vec![Payload::IdentificationInitiator(id_i.clone())];
-        // RFC 7296 §1.2: IDr goes after the certificate payloads and before AUTH
-        let id_r = self.config.id_r.clone().map(Payload::IdentificationResponder);
+        // RFC 7296 §1.2: CERTREQ and IDr go between our certificates and AUTH
+        let responder_payloads = certificate_request
+            .into_iter()
+            .chain(self.config.id_r.clone().map(Payload::IdentificationResponder));
 
         match client_auth {
-            ClientAuth::Password => payloads.extend(id_r),
+            ClientAuth::Password => payloads.extend(responder_payloads),
             ClientAuth::Machine(certificate) => {
                 debug!("Authenticating the machine as '{}'", certificate.subject_name());
 
                 payloads.extend(Self::certificate_payloads(certificate.certs().into_iter().take(1)));
 
-                payloads.push(Payload::CertificateRequest(CertificatePayload {
-                    encoding: CertificateEncoding::X509CertificateSignature,
-                    data: Bytes::default(),
-                }));
-
-                payloads.extend(id_r);
+                payloads.extend(responder_payloads);
                 payloads.push(Payload::Authentication(
                     self.session.auth_i_signature(&id_i.to_bytes())?,
                 ));
@@ -742,7 +762,7 @@ impl Ikev2Service {
                 debug!("Authenticating the user as '{}'", certificate.subject_name());
 
                 payloads.extend(Self::certificate_payloads(certificate.certs()));
-                payloads.extend(id_r);
+                payloads.extend(responder_payloads);
                 payloads.push(Payload::Authentication(
                     self.session.auth_i_signature(&id_i.to_bytes())?,
                 ));
@@ -924,6 +944,23 @@ impl Ikev2Service {
         )?;
 
         let proposal = self.parse_esp_proposal(&response, context.esp_spi)?;
+        let ts_i = self
+            .negotiated_selectors(&response, true)?
+            .context("No TSi payload in the final IKE_AUTH response")?;
+        let ts_r = self
+            .negotiated_selectors(&response, false)?
+            .context("No TSr payload in the final IKE_AUTH response")?;
+        let config_reply = Self::parse_config_reply(&response)?;
+        let office_mode = Self::office_mode_from(config_reply.as_deref().unwrap_or_default(), context.username)?;
+
+        if self.config.check_point.is_some() {
+            anyhow::ensure!(
+                config_reply.is_some(),
+                "No CFG_REPLY payload in the final IKE_AUTH response"
+            );
+            anyhow::ensure!(office_mode.is_some(), "No address in the CFG_REPLY");
+        }
+
         self.session.init_from_child_sa(proposal)?;
 
         if let Some(lifetime) = response
@@ -935,7 +972,6 @@ impl Ikev2Service {
             self.session.set_lifetime(Duration::from_secs(lifetime as u64));
         }
 
-        let office_mode = Self::parse_config_reply(&response, context.username)?;
         let address_expiry = Self::parse_address_expiry(&response);
 
         match address_expiry {
@@ -945,10 +981,9 @@ impl Ikev2Service {
 
         let result = AuthResult {
             office_mode,
-            ts_i: Self::traffic_selectors_of(&response, true)
-                .context("No TSi payload in the final IKE_AUTH response")?,
-            ts_r: Self::traffic_selectors_of(&response, false)
-                .context("No TSr payload in the final IKE_AUTH response")?,
+            config_reply: config_reply.unwrap_or_default(),
+            ts_i,
+            ts_r,
             notifies: response.notifies().cloned().collect(),
             address_expiry,
             auth_log,
@@ -958,7 +993,10 @@ impl Ikev2Service {
         trace!("IN  SPI : {:08x}, key len {}", esp_in.spi, esp_in.sk_e.len());
         trace!("OUT SPI : {:08x}, key len {}", esp_out.spi, esp_out.sk_e.len());
 
-        debug!("End IKE_AUTH, address: {}", result.office_mode.ip_address);
+        match &result.office_mode {
+            Some(office_mode) => debug!("End IKE_AUTH, address: {}", office_mode.ip_address),
+            None => debug!("End IKE_AUTH, no address assigned"),
+        }
 
         self.transport.enable_keepalive();
 
@@ -1133,13 +1171,12 @@ impl Ikev2Service {
 
         let proposal = self.parse_esp_proposal(&response, spi)?;
         let peer_nonce = Self::nonce_of(&response)?;
+        let result = ChildSaResult {
+            ts_i: self.negotiated_selectors(&response, true)?.unwrap_or_default(),
+            ts_r: self.negotiated_selectors(&response, false)?.unwrap_or_default(),
+        };
 
         self.session.rekey_child_sa(proposal, &nonce, &peer_nonce, true)?;
-
-        let result = ChildSaResult {
-            ts_i: Self::traffic_selectors_of(&response, true).unwrap_or_default(),
-            ts_r: Self::traffic_selectors_of(&response, false).unwrap_or_default(),
-        };
 
         debug!(
             "Child SA established, IN SPI {:08x}, OUT SPI {:08x}",
@@ -1558,6 +1595,13 @@ impl Ikev2Service {
             }
         };
 
+        let Some((ts_i, ts_r)) = self.answer_selectors(request) else {
+            warn!("Rejecting the child SA rekey: its traffic selectors have nothing in common with ours");
+            self.reject(request, NotifyType::TsUnacceptable, Bytes::default())
+                .await?;
+            return Ok(PeerRequest::Other);
+        };
+
         let spi: u32 = random();
         let nonce = Bytes::copy_from_slice(&random::<[u8; CHILD_SA_NONCE_SIZE]>());
 
@@ -1572,13 +1616,8 @@ impl Ikev2Service {
                 proposals: vec![Self::echo_esp_proposal(spi, &proposal)],
             }),
             Payload::Nonce(BasicPayload::new(nonce.clone())),
-            // the peer is the initiator of this exchange, so its side of the tunnel is TSi
-            Payload::TrafficSelectorInitiator(TrafficSelectorPayload {
-                selectors: self.config.ts_r.clone(),
-            }),
-            Payload::TrafficSelectorResponder(TrafficSelectorPayload {
-                selectors: self.config.ts_i.clone(),
-            }),
+            Payload::TrafficSelectorInitiator(TrafficSelectorPayload { selectors: ts_i }),
+            Payload::TrafficSelectorResponder(TrafficSelectorPayload { selectors: ts_r }),
         ];
 
         self.respond(request, payloads).await?;
@@ -1595,6 +1634,33 @@ impl Ikev2Service {
         );
 
         Ok(PeerRequest::ChildSaRekeyed)
+    }
+
+    /// TSi and TSr for the answer to a peer's child SA request: the part of what it asks for that is within our
+    /// configuration (RFC 7296 §2.9), or `None` when that leaves one side empty. The peer is the initiator of
+    /// this exchange, so its side of the tunnel is TSi.
+    ///
+    /// Check Point gateways have only been seen to take our whole offer back, so they keep getting that.
+    fn answer_selectors(&self, request: &Ikev2Message) -> Option<(Vec<TrafficSelector>, Vec<TrafficSelector>)> {
+        if self.config.check_point.is_some() {
+            return Some((self.config.ts_r.clone(), self.config.ts_i.clone()));
+        }
+
+        let narrow = |initiator, ours: &[TrafficSelector]| {
+            let mut narrowed = Vec::new();
+            for theirs in Self::traffic_selectors_of(request, initiator)? {
+                for common in ours.iter().filter_map(|selector| selector.intersection(&theirs)) {
+                    if !narrowed.contains(&common) {
+                        narrowed.push(common);
+                    }
+                }
+            }
+            // the payload counts its selectors in one octet
+            narrowed.truncate(usize::from(u8::MAX));
+            (!narrowed.is_empty()).then_some(narrowed)
+        };
+
+        Some((narrow(true, &self.config.ts_r)?, narrow(false, &self.config.ts_i)?))
     }
 
     /// RFC 7296 §3.1: the Initiator flag is set by the original initiator of the IKE SA a message belongs to.
@@ -1626,6 +1692,31 @@ impl Ikev2Service {
             Payload::TrafficSelectorResponder(ts) if !initiator => Some(ts.selectors.clone()),
             _ => None,
         })
+    }
+
+    /// The selectors a responder narrowed our offer to, `None` when it sent none.
+    ///
+    /// The Check Point profile offers all of IPv4, so only a selector its caller cannot use falls outside, and
+    /// that has never failed a login.
+    fn negotiated_selectors(
+        &self,
+        response: &Ikev2Message,
+        initiator: bool,
+    ) -> anyhow::Result<Option<Vec<TrafficSelector>>> {
+        let selectors = Self::traffic_selectors_of(response, initiator);
+
+        if let Some(selectors) = &selectors
+            && !self.config.offers_selectors(initiator, selectors)
+        {
+            let side = if initiator { "TSi" } else { "TSr" };
+            anyhow::ensure!(
+                self.config.check_point.is_some(),
+                "Responder's {side} goes beyond what we offered: {selectors:?}"
+            );
+            warn!("Responder's {side} goes beyond what we offered: {selectors:?}");
+        }
+
+        Ok(selectors)
     }
 
     fn nonce_of(message: &Ikev2Message) -> anyhow::Result<Bytes> {
@@ -1823,15 +1914,14 @@ impl Ikev2Service {
             .map(|seconds| Duration::from_secs(u32::from_be_bytes(seconds) as u64))
     }
 
-    fn parse_config_reply(response: &Ikev2Message, username: String) -> anyhow::Result<OfficeMode> {
-        let config = response
-            .payloads
-            .iter()
-            .find_map(|p| match p {
-                Payload::Configuration(config) => Some(config),
-                _ => None,
-            })
-            .context("No CFG_REPLY payload in the final IKE_AUTH response")?;
+    /// The attributes of the CFG_REPLY, `None` when the gateway sent none.
+    fn parse_config_reply(response: &Ikev2Message) -> anyhow::Result<Option<Vec<ConfigurationAttribute>>> {
+        let Some(config) = response.payloads.iter().find_map(|p| match p {
+            Payload::Configuration(config) => Some(config),
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
 
         anyhow::ensure!(
             config.cfg_type == ConfigurationType::Reply,
@@ -1839,35 +1929,40 @@ impl Ikev2Service {
             config.cfg_type
         );
 
+        Ok(Some(config.attributes.clone()))
+    }
+
+    /// `None` when the attributes assign no address.
+    fn office_mode_from(attributes: &[ConfigurationAttribute], username: String) -> anyhow::Result<Option<OfficeMode>> {
         let address =
             |data: &Bytes| -> Option<Ipv4Addr> { <[u8; 4]>::try_from(data.as_ref()).ok().map(Ipv4Addr::from) };
 
         let find = |attribute_type| {
-            config
-                .attributes
+            attributes
                 .iter()
                 .find(|a| a.attribute_type == attribute_type)
                 .map(|a| a.data.clone())
         };
 
         let all = |attribute_type| {
-            config
-                .attributes
+            attributes
                 .iter()
                 .filter(move |a| a.attribute_type == attribute_type)
                 .map(|a| a.data.clone())
         };
 
-        Ok(OfficeMode {
+        let Some(ip_address) = find(ConfigurationAttributeType::InternalIp4Address) else {
+            return Ok(None);
+        };
+
+        Ok(Some(OfficeMode {
             username,
             // the cookie arrives as 32 ASCII hex characters, not 16 octets,
             // exactly as the IKEv1 `CccSessionId` attribute does
             ccc_session: find(ConfigurationAttributeType::CccSessionCookie)
                 .map(|data| String::from_utf8_lossy(&data).trim_matches('\0').to_owned())
                 .unwrap_or_default(),
-            ip_address: find(ConfigurationAttributeType::InternalIp4Address)
-                .and_then(|data| address(&data))
-                .context("No address in the CFG_REPLY")?,
+            ip_address: address(&ip_address).context("Malformed address in the CFG_REPLY")?,
             netmask: find(ConfigurationAttributeType::InternalIp4Netmask)
                 .and_then(|data| address(&data))
                 .unwrap_or(Ipv4Addr::UNSPECIFIED),
@@ -1884,7 +1979,7 @@ impl Ikev2Service {
                         .collect::<Vec<_>>()
                 })
                 .collect(),
-        })
+        }))
     }
 }
 
@@ -1913,8 +2008,8 @@ mod tests {
         ikev2::{
             codec::{DirectionalKeys, Ikev2Codec, Ikev2Crypt},
             config::{AUTH_TIMEOUT, DEFAULT_TIMEOUT},
-            model::{AuthMethod, ConfigurationType, PayloadType, PseudoRandomFunction},
-            payload::{AuthenticationPayload, ConfigurationAttribute, ConfigurationPayload, KeyExchangePayload},
+            model::{AuthMethod, ConfigurationType, IdentificationType, PayloadType, PseudoRandomFunction},
+            payload::{AuthenticationPayload, ConfigurationPayload, KeyExchangePayload},
         },
         message::IsakmpMessageCodec,
         model::Identity,
@@ -2990,15 +3085,16 @@ mod tests {
         };
 
         // office mode carries the same data as the IKEv1 path, from CFG_REPLY
-        assert_eq!(result.office_mode.ip_address, OFFICE_IP);
-        assert_eq!(result.office_mode.netmask, Ipv4Addr::new(255, 255, 255, 0));
+        let office_mode = result.office_mode.unwrap();
+        assert_eq!(office_mode.ip_address, OFFICE_IP);
+        assert_eq!(office_mode.netmask, Ipv4Addr::new(255, 255, 255, 0));
         assert_eq!(
-            result.office_mode.dns,
+            office_mode.dns,
             vec![Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)]
         );
-        assert_eq!(result.office_mode.domains, vec!["example.com", "vpn.example.com"]);
-        assert_eq!(result.office_mode.ccc_session, "f42285023f780c51e8280c78b2fe34a6");
-        assert_eq!(result.office_mode.username, "testuser");
+        assert_eq!(office_mode.domains, vec!["example.com", "vpn.example.com"]);
+        assert_eq!(office_mode.ccc_session, "f42285023f780c51e8280c78b2fe34a6");
+        assert_eq!(office_mode.username, "testuser");
 
         // the gateway narrows the selectors and we keep every one
         assert_eq!(result.ts_i.len(), 1);
@@ -3647,7 +3743,7 @@ mod tests {
         let Ikev2Step::Done(result) = step else {
             panic!("expected the exchange to finish, got {step:?}");
         };
-        assert_eq!(result.office_mode.ip_address, OFFICE_IP);
+        assert_eq!(result.office_mode.unwrap().ip_address, OFFICE_IP);
         assert_eq!(service.session.esp_out().spi, ESP_SPI_R);
 
         let requests = script.requests();
@@ -4842,22 +4938,12 @@ mod tests {
 
     /// A config with nothing of Check Point in it, and nothing left at a value the profile shares.
     fn standard_config() -> Ikev2Config {
-        let subnet = |net: u8| TrafficSelector {
-            start_address: Bytes::copy_from_slice(&[10, net, 0, 0]),
-            end_address: Bytes::copy_from_slice(&[10, net, 255, 255]),
-            ..TrafficSelector::any_ipv4()
-        };
+        let subnet = |net| TrafficSelector::ipv4_range(Ipv4Addr::new(10, net, 0, 0), Ipv4Addr::new(10, net, 255, 255));
 
         Ikev2Config {
             dh_groups: vec![DhGroup::Ecp256, DhGroup::Modp2048],
-            id_i: Some(IdentificationPayload {
-                id_type: IdentificationType::Fqdn,
-                data: Bytes::from_static(b"client.example.com"),
-            }),
-            id_r: Some(IdentificationPayload {
-                id_type: IdentificationType::Fqdn,
-                data: Bytes::from_static(b"gw.example.com"),
-            }),
+            id_i: Some(IdentificationPayload::fqdn("client.example.com")),
+            id_r: Some(IdentificationPayload::fqdn("gw.example.com")),
             ts_i: vec![subnet(1)],
             ts_r: vec![subnet(2)],
             ..Ikev2Config::default()
@@ -4912,8 +4998,9 @@ mod tests {
             auth.payloads[0],
             Payload::IdentificationInitiator(config.id_i.clone().unwrap())
         );
+        assert_eq!(auth.payloads[1].as_payload_type(), PayloadType::CertificateRequest);
         assert_eq!(
-            auth.payloads[1],
+            auth.payloads[2],
             Payload::IdentificationResponder(config.id_r.clone().unwrap())
         );
         assert_eq!(Ikev2Service::traffic_selectors_of(auth, true), Some(config.ts_i));
@@ -5002,5 +5089,253 @@ mod tests {
         let answer = script.requests().last().unwrap().clone();
         assert_eq!(Ikev2Service::traffic_selectors_of(&answer, true), Some(config.ts_r));
         assert_eq!(Ikev2Service::traffic_selectors_of(&answer, false), Some(config.ts_i));
+    }
+
+    fn certificate_request_of(request: &Ikev2Message) -> Option<&Bytes> {
+        match sent_payload(request, PayloadType::CertificateRequest)? {
+            Payload::CertificateRequest(certificate_request) => Some(&certificate_request.data),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_certificate_request_names_the_custom_roots() {
+        let (gateway_key, root) = (&GATEWAY_CERTIFICATE.0, GATEWAY_CERTIFICATE.1.clone());
+        let (_, other_key, other_root) = machine_identity();
+        let hashes = [gateway_key, &other_key].map(|key| sha1(&key.public_key_to_der().unwrap()));
+
+        let cases = [
+            (IkeCertificateValidation::None, Vec::new()),
+            // the system roots are too many to name
+            (IkeCertificateValidation::TrustedIssuers(Vec::new()), Vec::new()),
+            (
+                IkeCertificateValidation::TrustedIssuers(vec![root, other_root]),
+                hashes.concat(),
+            ),
+        ];
+
+        for (certificate_validation, expected) in cases {
+            let request = Ikev2AuthRequest {
+                certificate_validation,
+                ..auth_request()
+            };
+
+            let (mut service, script) = standard_service(Identity::None).await;
+            service.do_auth(request.clone()).await.unwrap_err();
+            assert_eq!(certificate_request_of(&script.requests()[1]).unwrap(), &expected);
+
+            // a Check Point gateway is not asked at all
+            let (mut service, script) = authenticated_service().await;
+            service.do_auth(request).await.unwrap_err();
+            assert!(certificate_request_of(&script.requests()[1]).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_user_certificate_login_asks_for_the_gateway_certificate() {
+        let (mut service, script) = user_certificate_service().await;
+        service.config = Ikev2Config::default();
+        service.do_auth(auth_request()).await.unwrap_err();
+        assert!(certificate_request_of(&script.requests()[1]).is_some());
+    }
+
+    #[tokio::test]
+    async fn test_an_invalid_root_fails_before_anything_is_sent() {
+        let (mut service, script) = standard_service(Identity::None).await;
+        let request = Ikev2AuthRequest {
+            certificate_validation: IkeCertificateValidation::TrustedIssuers(vec![Bytes::from_static(b"junk")]),
+            ..auth_request()
+        };
+
+        service.do_auth(request).await.unwrap_err();
+        assert_eq!(script.requests().len(), 1, "IKE_SA_INIT alone");
+    }
+
+    /// Runs a user certificate login whose response has `change` applied to its payloads.
+    async fn login_with(
+        config: Ikev2Config,
+        change: impl FnOnce(&mut Vec<Payload>),
+    ) -> (Ikev2Service, anyhow::Result<Ikev2Step>) {
+        let (mut service, script) = user_certificate_service().await;
+        service.config = config;
+
+        let mut payloads = final_payloads(&service);
+        payloads[0] = Payload::Authentication(responder_signature(&service.session));
+        payloads.extend([Payload::IdentificationResponder(responder_id()), gateway_certificate()]);
+        change(&mut payloads);
+        script.push(ike_auth_response(&service, 1, payloads));
+
+        let result = service.do_auth(auth_request()).await;
+        (service, result)
+    }
+
+    fn remove_config_reply(payloads: &mut Vec<Payload>) {
+        payloads.retain(|p| !matches!(p, Payload::Configuration(_)));
+    }
+
+    fn remove_address(payloads: &mut Vec<Payload>) {
+        for payload in payloads {
+            if let Payload::Configuration(config) = payload {
+                config
+                    .attributes
+                    .retain(|a| a.attribute_type != ConfigurationAttributeType::InternalIp4Address);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_an_address_is_optional() {
+        let (service, step) = login_with(Ikev2Config::default(), remove_config_reply).await;
+        let Ikev2Step::Done(result) = step.unwrap() else {
+            panic!("expected the exchange to finish")
+        };
+        assert!(result.office_mode.is_none());
+        assert!(result.config_reply.is_empty());
+        assert_eq!(service.session.esp_out().spi, ESP_SPI_R);
+
+        // a gateway may hand out name servers and no address
+        let (_, step) = login_with(Ikev2Config::default(), remove_address).await;
+        let Ikev2Step::Done(result) = step.unwrap() else {
+            panic!("expected the exchange to finish")
+        };
+        assert!(result.office_mode.is_none());
+        assert!(
+            result
+                .config_reply
+                .iter()
+                .any(|a| a.attribute_type == ConfigurationAttributeType::InternalIp4Dns)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_check_point_login_needs_an_address() {
+        for change in [remove_config_reply, remove_address] {
+            let (service, result) = login_with(Ikev2Config::check_point(), change).await;
+            assert!(result.unwrap_err().to_string().contains("CFG_REPLY"));
+            assert_eq!(service.session.esp_out().spi, 0, "no child SA is installed");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_malformed_address_is_an_error() {
+        let (_, result) = login_with(Ikev2Config::default(), |payloads| {
+            for payload in payloads {
+                if let Payload::Configuration(config) = payload {
+                    config.attributes[0].data = Bytes::from_static(&[10, 0]);
+                }
+            }
+        })
+        .await;
+        assert!(result.unwrap_err().to_string().contains("Malformed address"));
+    }
+
+    #[tokio::test]
+    async fn test_selectors_beyond_the_offer_are_refused() {
+        // the response's TSr reaches outside this offer
+        let narrow = |check_point| Ikev2Config {
+            ts_r: vec![TrafficSelector::ipv4_range(
+                Ipv4Addr::new(172, 24, 0, 0),
+                Ipv4Addr::new(172, 24, 255, 255),
+            )],
+            check_point,
+            ..Ikev2Config::default()
+        };
+
+        let (service, result) = login_with(narrow(None), |_| {}).await;
+        assert!(result.unwrap_err().to_string().contains("TSr goes beyond"));
+        assert_eq!(service.session.esp_out().spi, 0, "no child SA is installed");
+
+        // with a Check Point gateway it is only logged
+        let (_, result) = login_with(narrow(Ikev2Config::check_point().check_point), |_| {}).await;
+        assert!(matches!(result.unwrap(), Ikev2Step::Done(_)));
+    }
+
+    #[tokio::test]
+    async fn test_child_sa_refuses_selectors_beyond_the_offer() {
+        let (mut service, script) = service_with_child_sa().await;
+        let before = service.session.esp_in();
+        service.config = standard_config();
+
+        // child_sa_payloads answers with all of IPv4
+        script.push(child_sa_response(
+            &service,
+            ExchangeType::CreateChildSa,
+            4,
+            child_sa_payloads(),
+        ));
+
+        let err = service.create_child_sa().await.unwrap_err().to_string();
+        assert!(err.contains("TSi goes beyond"), "{err}");
+        assert_eq!(service.session.esp_in(), before);
+    }
+
+    /// A peer's child SA rekey asking for these selectors, its own side first.
+    fn child_rekey_request(service: &Ikev2Service, ts_i: TrafficSelector, ts_r: TrafficSelector) -> Ikev2Message {
+        let mut payloads = child_sa_payloads();
+        for payload in &mut payloads {
+            match payload {
+                Payload::TrafficSelectorInitiator(ts) => ts.selectors = vec![ts_i.clone()],
+                Payload::TrafficSelectorResponder(ts) => ts.selectors = vec![ts_r.clone()],
+                _ => {}
+            }
+        }
+        peer_request(
+            service.session.initiator_spi(),
+            service.session.responder_spi(),
+            ExchangeType::CreateChildSa,
+            0,
+            payloads,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_peer_rekey_is_narrowed_to_what_it_asks_for() {
+        let (mut service, script) = service_with_child_sa().await;
+        let host = TrafficSelector::ipv4_range(Ipv4Addr::new(10, 1, 0, 7), Ipv4Addr::new(10, 1, 0, 7));
+        // half inside our 10.2.0.0/16
+        let request = child_rekey_request(
+            &service,
+            TrafficSelector::ipv4_range(Ipv4Addr::new(10, 2, 128, 0), Ipv4Addr::new(10, 3, 255, 255)),
+            host.clone(),
+        );
+
+        // Check Point gets the whole offer, as ever
+        let answer = |script: &Script| script.requests().last().unwrap().clone();
+        service.answer_child_sa_rekey(&request).await.unwrap();
+        let any = Some(vec![TrafficSelector::any_ipv4()]);
+        assert_eq!(Ikev2Service::traffic_selectors_of(&answer(&script), true), any);
+        assert_eq!(Ikev2Service::traffic_selectors_of(&answer(&script), false), any);
+
+        service.config = standard_config();
+        service.answer_child_sa_rekey(&request).await.unwrap();
+        assert_eq!(
+            Ikev2Service::traffic_selectors_of(&answer(&script), true),
+            Some(vec![TrafficSelector::ipv4_range(
+                Ipv4Addr::new(10, 2, 128, 0),
+                Ipv4Addr::new(10, 2, 255, 255)
+            )])
+        );
+        assert_eq!(
+            Ikev2Service::traffic_selectors_of(&answer(&script), false),
+            Some(vec![host])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_peer_rekey_without_common_selectors_is_refused() {
+        let (mut service, script) = service_with_child_sa().await;
+        service.config = standard_config();
+        let before = service.session.esp_in();
+
+        let elsewhere = TrafficSelector::ipv4_range(Ipv4Addr::new(192, 0, 2, 0), Ipv4Addr::new(192, 0, 2, 255));
+        let request = child_rekey_request(&service, elsewhere, TrafficSelector::any_ipv4());
+
+        assert_eq!(
+            service.answer_child_sa_rekey(&request).await.unwrap(),
+            PeerRequest::Other
+        );
+        let answer = script.requests().last().unwrap().clone();
+        assert!(answer.find_notify(NotifyType::TsUnacceptable).is_some());
+        assert_eq!(service.session.esp_in(), before);
     }
 }

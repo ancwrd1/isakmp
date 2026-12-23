@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use anyhow::Context;
 use bytes::Bytes;
 use clap::{Parser, Subcommand, ValueEnum};
 use isakmp::{
@@ -260,12 +261,13 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    println!("Authenticated as {}", result.office_mode.username);
-    println!("Address    : {}", result.office_mode.ip_address);
-    println!("Netmask    : {}", result.office_mode.netmask);
-    println!("DNS        : {:?}", result.office_mode.dns);
-    println!("Domains    : {:?}", result.office_mode.domains);
-    println!("CCC session: {}", result.office_mode.ccc_session);
+    let office_mode = result.office_mode.context("The gateway assigned no address")?;
+    println!("Authenticated as {}", office_mode.username);
+    println!("Address    : {}", office_mode.ip_address);
+    println!("Netmask    : {}", office_mode.netmask);
+    println!("DNS        : {:?}", office_mode.dns);
+    println!("Domains    : {:?}", office_mode.domains);
+    println!("CCC session: {}", office_mode.ccc_session);
     println!("Lifetime   : {:?}", session.lifetime());
 
     for selector in &result.ts_r {

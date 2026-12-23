@@ -1,10 +1,14 @@
 //! IKEv2 payload structures per RFC 7296 §3.
 
-use std::io::{Cursor, Read};
+use std::{
+    io::{Cursor, Read},
+    net::Ipv4Addr,
+};
 
 use anyhow::Context;
 use byteorder::{BigEndian, ReadBytesExt};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use openssl::x509::X509Name;
 use tracing::trace;
 
 use crate::{
@@ -306,6 +310,60 @@ pub struct IdentificationPayload {
     pub data: Bytes,
 }
 
+impl IdentificationPayload {
+    pub fn new(id_type: IdentificationType, data: impl Into<Bytes>) -> Self {
+        Self {
+            id_type,
+            data: data.into(),
+        }
+    }
+
+    pub fn ipv4(address: Ipv4Addr) -> Self {
+        Self::new(IdentificationType::Ipv4Address, address.octets().to_vec())
+    }
+
+    /// A fully qualified domain name, without a terminator.
+    pub fn fqdn(name: impl Into<String>) -> Self {
+        Self::new(IdentificationType::Fqdn, name.into())
+    }
+
+    /// An RFC 822 e-mail address, without a terminator.
+    pub fn email(address: impl Into<String>) -> Self {
+        Self::new(IdentificationType::Rfc822Address, address.into())
+    }
+
+    /// A DER-encoded X.501 distinguished name, such as
+    /// [`ClientCertificate::subject`](crate::certs::ClientCertificate::subject) returns.
+    pub fn dn(der: impl Into<Bytes>) -> Self {
+        Self::new(IdentificationType::DerAsn1Dn, der)
+    }
+
+    /// Opaque octets with a meaning private to the peers.
+    pub fn key_id(id: impl Into<Bytes>) -> Self {
+        Self::new(IdentificationType::KeyId, id)
+    }
+
+    /// Whether the data is what the type calls for. Types this crate has no constructor for are not checked.
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        match self.id_type {
+            IdentificationType::Ipv4Address => {
+                anyhow::ensure!(self.data.len() == 4, "an IPv4 address identity is not 4 octets long")
+            }
+            IdentificationType::Fqdn | IdentificationType::Rfc822Address => anyhow::ensure!(
+                !self.data.is_empty() && self.data.iter().all(u8::is_ascii_graphic),
+                "a {:?} identity is not plain ASCII text",
+                self.id_type
+            ),
+            IdentificationType::DerAsn1Dn => {
+                X509Name::from_der(&self.data).context("the identity is not a DER-encoded distinguished name")?;
+            }
+            IdentificationType::KeyId => anyhow::ensure!(!self.data.is_empty(), "an empty KEY_ID identity"),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 impl PayloadLike for IdentificationPayload {
     fn to_bytes(&self) -> Bytes {
         let mut buf = BytesMut::with_capacity(self.len());
@@ -493,17 +551,77 @@ pub struct TrafficSelector {
     pub end_address: Bytes,
 }
 
+/// RFC 7296 §3.13.1: this start and end mean OPAQUE, the ports being unavailable, as in later fragments. It is
+/// not a range, and only a selector for all ports covers it.
+const OPAQUE_PORTS: (u16, u16) = (u16::MAX, 0);
+const ANY_PORTS: (u16, u16) = (0, u16::MAX);
+
+fn intersect_ports(a: (u16, u16), b: (u16, u16)) -> Option<(u16, u16)> {
+    match (a, b) {
+        (OPAQUE_PORTS, OPAQUE_PORTS) | (OPAQUE_PORTS, ANY_PORTS) | (ANY_PORTS, OPAQUE_PORTS) => Some(OPAQUE_PORTS),
+        _ => {
+            let (start, end) = (a.0.max(b.0), a.1.min(b.1));
+            (start <= end).then_some((start, end))
+        }
+    }
+}
+
 impl TrafficSelector {
     /// A selector matching every IPv4 address, port and protocol.
     pub fn any_ipv4() -> Self {
+        Self::ipv4_range(Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST)
+    }
+
+    /// A selector matching every port and protocol of an inclusive range of IPv4 addresses.
+    pub fn ipv4_range(start: Ipv4Addr, end: Ipv4Addr) -> Self {
         Self {
             ts_type: TrafficSelectorType::Ipv4AddrRange,
             ip_protocol_id: 0,
             start_port: 0,
             end_port: u16::MAX,
-            start_address: Bytes::from_static(&[0, 0, 0, 0]),
-            end_address: Bytes::from_static(&[255, 255, 255, 255]),
+            start_address: Bytes::copy_from_slice(&start.octets()),
+            end_address: Bytes::copy_from_slice(&end.octets()),
         }
+    }
+
+    /// The traffic both selectors match, `None` when there is none or either is malformed.
+    pub fn intersection(&self, other: &Self) -> Option<Self> {
+        let address_len = self.start_address.len();
+        if self.ts_type != other.ts_type
+            || [&self.end_address, &other.start_address, &other.end_address]
+                .iter()
+                .any(|address| address.len() != address_len)
+        {
+            return None;
+        }
+
+        // protocol 0 is any protocol
+        let ip_protocol_id = match (self.ip_protocol_id, other.ip_protocol_id) {
+            (0, protocol) | (protocol, 0) => protocol,
+            (ours, theirs) if ours == theirs => ours,
+            _ => return None,
+        };
+
+        let (start_port, end_port) =
+            intersect_ports((self.start_port, self.end_port), (other.start_port, other.end_port))?;
+
+        // addresses are big-endian and of one length, so octet order is numeric order
+        let start_address = self.start_address.clone().max(other.start_address.clone());
+        let end_address = self.end_address.clone().min(other.end_address.clone());
+
+        (start_address <= end_address).then_some(Self {
+            ts_type: self.ts_type,
+            ip_protocol_id,
+            start_port,
+            end_port,
+            start_address,
+            end_address,
+        })
+    }
+
+    /// Whether everything `other` matches is matched by this selector too.
+    pub fn contains(&self, other: &Self) -> bool {
+        self.intersection(other).as_ref() == Some(other)
     }
 
     pub fn to_bytes(&self) -> Bytes {
@@ -1150,5 +1268,98 @@ mod tests {
         .to_vec();
         sa[7] = 9;
         assert!(SecurityAssociationPayload::parse(&mut Cursor::new(sa)).is_err());
+    }
+
+    #[test]
+    fn test_identity_constructors() {
+        let cases = [
+            (
+                IdentificationPayload::ipv4(Ipv4Addr::new(192, 0, 2, 1)),
+                "01000000c0000201",
+            ),
+            (
+                IdentificationPayload::fqdn("gw.example"),
+                "0200000067772e6578616d706c65",
+            ),
+            (
+                IdentificationPayload::email("a@b.example"),
+                "030000006140622e6578616d706c65",
+            ),
+            (
+                // CN=a
+                IdentificationPayload::dn(hex::decode("300c310a300806035504030c0161").unwrap()),
+                "09000000300c310a300806035504030c0161",
+            ),
+            (IdentificationPayload::key_id(&b"\x00\xff"[..]), "0b00000000ff"),
+        ];
+
+        for (id, expected) in cases {
+            assert_eq!(hex::encode(id.to_bytes()), expected);
+            id.validate().unwrap();
+        }
+
+        for id in [
+            IdentificationPayload::new(IdentificationType::Ipv4Address, &b"192.0.2.1"[..]),
+            IdentificationPayload::fqdn(""),
+            IdentificationPayload::fqdn("gw.example\0"),
+            IdentificationPayload::email("j\u{fc}rgen@b.example"),
+            IdentificationPayload::dn(&b"CN=a"[..]),
+            IdentificationPayload::key_id(Bytes::new()),
+        ] {
+            assert!(id.validate().is_err(), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn test_selector_containment() {
+        let net = |start: [u8; 4], end: [u8; 4]| TrafficSelector::ipv4_range(start.into(), end.into());
+        let ports = |start_port, end_port| TrafficSelector {
+            start_port,
+            end_port,
+            ip_protocol_id: 6,
+            ..net([10, 1, 0, 0], [10, 1, 255, 255])
+        };
+        let any = TrafficSelector::any_ipv4();
+        let subnet = net([10, 1, 0, 0], [10, 1, 255, 255]);
+
+        assert!(any.contains(&any));
+        assert!(any.contains(&subnet));
+        assert!(!subnet.contains(&any));
+        assert!(subnet.contains(&net([10, 1, 2, 3], [10, 1, 2, 3])));
+
+        // an overlap is not containment, but it does intersect
+        let overlapping = net([10, 1, 128, 0], [10, 2, 0, 5]);
+        assert!(!subnet.contains(&overlapping));
+        assert_eq!(
+            subnet.intersection(&overlapping),
+            Some(net([10, 1, 128, 0], [10, 1, 255, 255]))
+        );
+        assert_eq!(subnet.intersection(&net([10, 2, 0, 0], [10, 2, 0, 5])), None);
+
+        // a protocol and ports narrow a selector for any, never the other way round
+        assert!(subnet.contains(&ports(443, 443)));
+        assert!(!ports(443, 443).contains(&subnet));
+        assert!(ports(400, 500).contains(&ports(443, 443)));
+        assert!(!ports(400, 500).contains(&ports(443, 501)));
+        assert!(!ports(443, 443).contains(&TrafficSelector {
+            ip_protocol_id: 17,
+            ..ports(443, 443)
+        }));
+
+        // OPAQUE is covered by all ports, not by some
+        assert!(subnet.contains(&ports(65535, 0)));
+        assert!(!ports(400, 500).contains(&ports(65535, 0)));
+
+        // malformed: reversed addresses and ports, a wrong address length, another family
+        assert!(!any.contains(&net([10, 0, 0, 2], [10, 0, 0, 1])));
+        assert!(!any.contains(&ports(500, 400)));
+        assert!(!any.contains(&TrafficSelector {
+            end_address: Bytes::from_static(&[255; 16]),
+            ..any.clone()
+        }));
+        assert!(!any.contains(&TrafficSelector {
+            ts_type: TrafficSelectorType::Ipv6AddrRange,
+            ..any.clone()
+        }));
     }
 }
