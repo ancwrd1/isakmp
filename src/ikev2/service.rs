@@ -17,17 +17,17 @@ use crate::{
     certs::{ClientCertificate, find_by_key_hash, validate_peer_certificates},
     crypto::GroupType,
     ikev2::{
+        config::{IkeProposal, Ikev2Config},
         eap::EapMessage,
         message::Ikev2Message,
         model::{
             CertificateEncoding, ConfigurationAttributeType, ConfigurationType, DhGroup, EapCode, EapType,
             EncryptionAlgorithm, ExchangeType, ExtendedSequenceNumbers, Flags, IdentificationType, Ikev2EspProposal,
-            Ikev2SaProposal, IntegrityAlgorithm, NotifyType, ProtocolId, PseudoRandomFunction, TransformType,
+            Ikev2SaProposal, IntegrityAlgorithm, NotifyType, ProtocolId, TransformType,
         },
         payload::{
-            CertificatePayload, ConfigurationAttribute, ConfigurationPayload, DeletePayload, IdentificationPayload,
-            KeyExchangePayload, NotifyPayload, Payload, Proposal, SecurityAssociationPayload, TrafficSelector,
-            TrafficSelectorPayload, Transform,
+            CertificatePayload, DeletePayload, IdentificationPayload, KeyExchangePayload, NotifyPayload, Payload,
+            Proposal, SecurityAssociationPayload, TrafficSelector, TrafficSelectorPayload, Transform,
         },
         session::{Ikev2Session, ResponderAuth},
     },
@@ -56,12 +56,10 @@ impl std::fmt::Display for ExchangeRejected {
 
 impl std::error::Error for ExchangeRejected {}
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
-const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 // RFC 7296 §2.1: the initiator retransmits with an exponential backoff until the exchange times out. Starting
-// at one second, a request is sent four times in its 10 seconds before giving up. Every request retransmits but
-// an EAP answer: how the gateway treats a retransmitted IKE_AUTH while it holds the response for an MFA approval
-// has not been observed, and a spent one-time password must not be offered twice.
+// at one second, a request is sent four times in the default 10 seconds before giving up. Every request
+// retransmits but an EAP answer: how the gateway treats a retransmitted IKE_AUTH while it holds the response for
+// an MFA approval has not been observed, and a spent one-time password must not be offered twice.
 const RETRANSMIT_INITIAL: Duration = Duration::from_secs(1);
 const RETRANSMIT_MAX: Duration = Duration::from_secs(16);
 
@@ -69,34 +67,6 @@ const MAX_SA_INIT_ATTEMPTS: usize = 6;
 
 // RFC 7296 §2.10 wants at least 16 octets, and no less than half the PRF's key size.
 const CHILD_SA_NONCE_SIZE: usize = 32;
-
-const OFFERED_ENCRYPTION: [(EncryptionAlgorithm, Option<u16>); 3] = [
-    (EncryptionAlgorithm::AesCbc, Some(32)),
-    (EncryptionAlgorithm::AesCbc, Some(16)),
-    (EncryptionAlgorithm::DesEde3Cbc, None),
-];
-
-const OFFERED_PRF: [PseudoRandomFunction; 4] = [
-    PseudoRandomFunction::HmacSha512,
-    PseudoRandomFunction::HmacSha384,
-    PseudoRandomFunction::HmacSha256,
-    PseudoRandomFunction::HmacSha1,
-];
-
-const OFFERED_INTEGRITY: [IntegrityAlgorithm; 4] = [
-    IntegrityAlgorithm::HmacSha512_256,
-    IntegrityAlgorithm::HmacSha384_192,
-    IntegrityAlgorithm::HmacSha256_128,
-    IntegrityAlgorithm::HmacSha1_96,
-];
-
-const OFFERED_GROUPS: [DhGroup; 5] = [
-    DhGroup::Ecp521,
-    DhGroup::Ecp384,
-    DhGroup::Ecp256,
-    DhGroup::Modp2048,
-    DhGroup::Modp1024,
-];
 
 // RFC 7296 §2.23: `SHA1(SPIi | SPIr | IP | port)`, with SHA-1 fixed by the specification rather than negotiated.
 fn nat_detection_hash(initiator_spi: u64, responder_spi: u64, endpoint: SocketAddrV4) -> Bytes {
@@ -118,34 +88,32 @@ pub struct SaInitResult {
 }
 
 pub struct Ikev2Service {
-    socket_timeout: Duration,
+    config: Ikev2Config,
     transport: Box<dyn IsakmpTransport<Ikev2Message> + Send + Sync>,
     session: Ikev2Session,
     message_id: u32,
     auth: Option<AuthContext>,
-    machine_auth_notify: Option<NotifyType>,
-    ccc_auth_notify: Vec<NotifyType>,
     local_address: Option<Ipv4Addr>,
-    fragmentation: bool,
     /// The outbound and inbound SPIs of the child SA the peer's last rekey replaced, for answering its Delete.
     retired_child_sa: Option<(u32, u32)>,
 }
 
 impl Ikev2Service {
+    /// Fails if the config offers something that cannot be keyed, see [`Ikev2Config::validate`].
     pub fn new(
         transport: Box<dyn IsakmpTransport<Ikev2Message> + Send + Sync>,
         session: Ikev2Session,
+        config: Ikev2Config,
     ) -> anyhow::Result<Self> {
+        config.validate()?;
+
         Ok(Self {
-            socket_timeout: DEFAULT_TIMEOUT,
+            config,
             transport,
             session,
             message_id: 0,
             auth: None,
-            machine_auth_notify: Some(NotifyType::CpRaUsingMachineAuth),
-            ccc_auth_notify: vec![NotifyType::CccAuth],
             local_address: None,
-            fragmentation: true,
             retired_child_sa: None,
         })
     }
@@ -154,18 +122,8 @@ impl Ikev2Service {
         &mut self.session
     }
 
-    pub fn set_machine_auth_notify(&mut self, notify_type: Option<NotifyType>) {
-        self.machine_auth_notify = notify_type;
-    }
-
-    pub fn set_ccc_auth_notify(&mut self, types: impl IntoIterator<Item = NotifyType>) {
-        self.ccc_auth_notify = types.into_iter().collect();
-    }
-
-    /// Whether IKE_SA_INIT offers IKE fragmentation (RFC 7383). On by default; it is used only if the
-    /// gateway accepts the offer, and only over UDP.
-    pub fn set_fragmentation(&mut self, fragmentation: bool) {
-        self.fragmentation = fragmentation;
+    pub fn config(&self) -> &Ikev2Config {
+        &self.config
     }
 
     fn client_auth(&self) -> ClientAuth {
@@ -184,31 +142,10 @@ impl Ikev2Service {
         let initiator = self.session.initiator();
         let initiator_spi = self.session.initiator_spi();
 
-        let mut transforms = OFFERED_ENCRYPTION
-            .into_iter()
-            .map(|(algorithm, key_len)| Transform::encryption(algorithm, key_len))
-            .chain(OFFERED_PRF.into_iter().map(Transform::prf))
-            .chain(OFFERED_INTEGRITY.into_iter().map(Transform::integrity))
-            .collect::<Vec<_>>();
-
-        // our KE payload is for the session's group, so it leads the list
         let our_group = DhGroup::from(self.session.dh_group());
-        transforms.push(Transform::dh_group(our_group));
-        transforms.extend(
-            OFFERED_GROUPS
-                .into_iter()
-                .filter(|group| *group != our_group)
-                .map(Transform::dh_group),
-        );
 
         let sa = Payload::SecurityAssociation(SecurityAssociationPayload {
-            proposals: vec![Proposal {
-                proposal_num: 1,
-                protocol_id: ProtocolId::Ike,
-                // RFC 7296 §3.3.1: the IKE SA's SPIs are in the header already
-                spi: Bytes::default(),
-                transforms,
-            }],
+            proposals: self.config.build_ike_proposals(our_group),
         });
 
         let mut payloads = Vec::new();
@@ -236,17 +173,19 @@ impl Ikev2Service {
         ]);
 
         // RFC 7383 §2.3: the offer is an empty notify, which a supporting responder echoes
-        if self.fragmentation {
+        if self.config.fragmentation {
             payloads.push(Payload::Notify(NotifyPayload::new(
                 NotifyType::Ikev2FragmentationSupported,
                 Bytes::default(),
             )));
         }
 
-        payloads.push(Payload::VendorId(BasicPayload::new(Bytes::from_static(VID_CHECKPOINT))));
+        if let Some(check_point) = &self.config.check_point {
+            payloads.push(Payload::VendorId(BasicPayload::new(Bytes::from_static(VID_CHECKPOINT))));
 
-        if let Some(notify_type) = self.machine_auth_notify {
-            payloads.push(Payload::Notify(NotifyPayload::new(notify_type, Bytes::default())));
+            if let Some(notify_type) = check_point.machine_auth_notify {
+                payloads.push(Payload::Notify(NotifyPayload::new(notify_type, Bytes::default())));
+            }
         }
 
         Ikev2Message {
@@ -265,6 +204,11 @@ impl Ikev2Service {
 
         self.local_address = Some(*local.ip());
 
+        if !self.config.dh_groups.contains(&self.session.dh_group().into()) {
+            let group = self.config.dh_groups.first().context("No D-H groups")?;
+            self.session.set_dh_group(group.to_group_type()?)?;
+        }
+
         let mut cookie: Option<Bytes> = None;
         let mut attempt = 0;
 
@@ -277,7 +221,7 @@ impl Ikev2Service {
 
             let request = self.build_sa_init(local, gateway, cookie.as_ref());
             self.transport.send_request(&request).await?;
-            let mut retransmission = Retransmission::new(self.socket_timeout, !self.transport.is_reliable());
+            let mut retransmission = Retransmission::new(self.config.exchange_timeout, !self.transport.is_reliable());
             let response = self.receive_response(&mut retransmission).await?;
 
             // A responder under load answers with a cookie instead of an SA and expects the same request back with the cookie attached.
@@ -302,6 +246,11 @@ impl Ikev2Service {
                     anyhow::ensure!(
                         group_type != self.session.dh_group(),
                         "IKE_SA_INIT rejected: responder wants D-H group {group}, which it was just offered"
+                    );
+                    // the notify is not authenticated, so it must not talk us into a group we would not offer
+                    anyhow::ensure!(
+                        self.config.dh_groups.contains(&group.into()),
+                        "IKE_SA_INIT rejected: responder wants D-H group {group}, which is not offered"
                     );
 
                     debug!("Responder wants D-H group {group}, retrying IKE_SA_INIT");
@@ -332,7 +281,8 @@ impl Ikev2Service {
         } else {
             debug!("Gateway does not support IKEv2 fragmentation");
         }
-        self.session.set_fragmentation(self.fragmentation && fragmentation);
+        self.session
+            .set_fragmentation(self.config.fragmentation && fragmentation);
 
         self.log_certificate_requests(&response);
 
@@ -398,9 +348,23 @@ impl Ikev2Service {
             })
             .context("No SA payload in the IKE_SA_INIT response")?;
 
+        let IkeProposal {
+            encryption: offered_encryption,
+            prf: offered_prf,
+            integrity: offered_integrity,
+        } = self
+            .config
+            .offered_ike_proposal(proposal.proposal_num)
+            .with_context(|| {
+                format!(
+                    "Responder chose proposal {}, which we did not offer",
+                    proposal.proposal_num
+                )
+            })?;
+
         let encryption_transform = self
             .choose(proposal, TransformType::EncryptionAlgorithm, &|transform| {
-                OFFERED_ENCRYPTION.iter().any(|(algorithm, key_len)| {
+                offered_encryption.iter().any(|(algorithm, key_len)| {
                     u16::from(*algorithm) == transform.transform_id && key_len.map(usize::from) == transform.key_len()
                 })
             })
@@ -418,7 +382,7 @@ impl Ikev2Service {
 
         let prf = self
             .choose(proposal, TransformType::PseudoRandomFunction, &|transform| {
-                OFFERED_PRF
+                offered_prf
                     .iter()
                     .any(|algorithm| u16::from(*algorithm) == transform.transform_id)
             })
@@ -427,7 +391,7 @@ impl Ikev2Service {
 
         let integrity = self
             .choose(proposal, TransformType::IntegrityAlgorithm, &|transform| {
-                OFFERED_INTEGRITY
+                offered_integrity
                     .iter()
                     .any(|algorithm| u16::from(*algorithm) == transform.transform_id)
             })
@@ -520,6 +484,7 @@ impl Ikev2Service {
 #[derive(Debug, Clone, Default)]
 pub struct Ikev2AuthRequest {
     pub username: String,
+    /// The CCC auth blob, sent only with the Check Point extensions
     pub auth_blob: String,
     pub machine_name: Option<String>,
     pub certificate_validation: IkeCertificateValidation,
@@ -639,25 +604,13 @@ impl Ikev2Service {
 
         let client_auth = self.client_auth();
 
-        // RFC 7296 §3.5: KEY_ID data is opaque, and Check Point puts a NUL-terminated user name in it.
-        // Without a user name, as in identity provider login, the Check Point client identifies itself
-        // by its address instead: an empty KEY_ID fails the login once the browser step is done.
-        let user_id = match self.local_address {
-            Some(address) if request.username.is_empty() => IdentificationPayload {
-                id_type: IdentificationType::Ipv4Address,
-                data: Bytes::copy_from_slice(&address.octets()),
-            },
-            _ => IdentificationPayload {
-                id_type: IdentificationType::KeyId,
-                data: Bytes::from(format!("{}\0", request.username)),
-            },
-        };
+        let user_id = self.user_identity(&request.username);
 
         let id_i = match &client_auth {
-            ClientAuth::User(certificate) => IdentificationPayload {
+            ClientAuth::User(certificate) => self.config.id_i.clone().unwrap_or_else(|| IdentificationPayload {
                 id_type: IdentificationType::DerAsn1Dn,
                 data: certificate.subject(),
-            },
+            }),
             ClientAuth::Machine(_) => {
                 let machine_name = request
                     .machine_name
@@ -715,6 +668,31 @@ impl Ikev2Service {
         self.continue_auth(response).await
     }
 
+    /// The identity of a user who authenticates with credentials.
+    ///
+    /// RFC 7296 §3.5: KEY_ID data is opaque, and Check Point puts a NUL-terminated user name in it.
+    /// Without a user name, as in identity provider login, the Check Point client identifies itself
+    /// by its address instead: an empty KEY_ID fails the login once the browser step is done.
+    fn user_identity(&self, username: &str) -> IdentificationPayload {
+        if let Some(id_i) = &self.config.id_i {
+            return id_i.clone();
+        }
+
+        match self.local_address {
+            Some(address) if username.is_empty() => IdentificationPayload {
+                id_type: IdentificationType::Ipv4Address,
+                data: Bytes::copy_from_slice(&address.octets()),
+            },
+            _ => {
+                let terminator = if self.config.check_point.is_some() { "\0" } else { "" };
+                IdentificationPayload {
+                    id_type: IdentificationType::KeyId,
+                    data: Bytes::from(format!("{username}{terminator}")),
+                }
+            }
+        }
+    }
+
     async fn do_second_auth(&mut self, user_id: IdentificationPayload) -> anyhow::Result<Ikev2Step> {
         debug!("Machine authenticated, beginning the user's authentication round");
 
@@ -740,9 +718,11 @@ impl Ikev2Service {
         auth_blob: Bytes,
     ) -> anyhow::Result<Vec<Payload>> {
         let mut payloads = vec![Payload::IdentificationInitiator(id_i.clone())];
+        // RFC 7296 §1.2: IDr goes after the certificate payloads and before AUTH
+        let id_r = self.config.id_r.clone().map(Payload::IdentificationResponder);
 
         match client_auth {
-            ClientAuth::Password => {}
+            ClientAuth::Password => payloads.extend(id_r),
             ClientAuth::Machine(certificate) => {
                 debug!("Authenticating the machine as '{}'", certificate.subject_name());
 
@@ -753,6 +733,7 @@ impl Ikev2Service {
                     data: Bytes::default(),
                 }));
 
+                payloads.extend(id_r);
                 payloads.push(Payload::Authentication(
                     self.session.auth_i_signature(&id_i.to_bytes())?,
                 ));
@@ -761,24 +742,24 @@ impl Ikev2Service {
                 debug!("Authenticating the user as '{}'", certificate.subject_name());
 
                 payloads.extend(Self::certificate_payloads(certificate.certs()));
+                payloads.extend(id_r);
                 payloads.push(Payload::Authentication(
                     self.session.auth_i_signature(&id_i.to_bytes())?,
                 ));
             }
         }
 
+        payloads.extend(self.config.build_config_request().map(Payload::Configuration));
+
         payloads.extend([
-            // an empty INTERNAL_IP4_ADDRESS lets the gateway assign the office mode address
-            Payload::Configuration(Self::build_config_request(None, true)),
             Payload::SecurityAssociation(SecurityAssociationPayload {
-                proposals: Self::build_esp_proposals(esp_spi),
+                proposals: self.config.build_esp_proposals(esp_spi),
             }),
-            // we propose everything and let the gateway narrow it
             Payload::TrafficSelectorInitiator(TrafficSelectorPayload {
-                selectors: vec![TrafficSelector::any_ipv4()],
+                selectors: self.config.ts_i.clone(),
             }),
             Payload::TrafficSelectorResponder(TrafficSelectorPayload {
-                selectors: vec![TrafficSelector::any_ipv4()],
+                selectors: self.config.ts_r.clone(),
             }),
             Payload::Notify(NotifyPayload::new(NotifyType::InitialContact, Bytes::default())),
             Payload::Notify(NotifyPayload::new(
@@ -788,13 +769,16 @@ impl Ikev2Service {
             Payload::Notify(NotifyPayload::new(NotifyType::NonFirstFragmentsAlso, Bytes::default())),
         ]);
 
-        debug!("Sending the CCC auth blob as {:?}", self.ccc_auth_notify);
+        if let Some(check_point) = &self.config.check_point {
+            debug!("Sending the CCC auth blob as {:?}", check_point.ccc_auth_notify);
 
-        payloads.extend(
-            self.ccc_auth_notify
-                .iter()
-                .map(|notify_type| Payload::Notify(NotifyPayload::new(*notify_type, auth_blob.clone()))),
-        );
+            payloads.extend(
+                check_point
+                    .ccc_auth_notify
+                    .iter()
+                    .map(|notify_type| Payload::Notify(NotifyPayload::new(*notify_type, auth_blob.clone()))),
+            );
+        }
 
         payloads.push(Payload::Notify(NotifyPayload::new(
             NotifyType::MultipleAuthSupported,
@@ -802,7 +786,12 @@ impl Ikev2Service {
         )));
 
         if matches!(client_auth, ClientAuth::Machine(_)) {
-            if let Some(notify_type) = self.machine_auth_notify {
+            if let Some(notify_type) = self
+                .config
+                .check_point
+                .as_ref()
+                .and_then(|check_point| check_point.machine_auth_notify)
+            {
                 payloads.push(Payload::Notify(NotifyPayload::new(notify_type, Bytes::default())));
             }
 
@@ -856,7 +845,7 @@ impl Ikev2Service {
                 vec![Payload::Eap(BasicPayload::new_sensitive(
                     EapMessage::response(&pending, answer).to_bytes(),
                 ))],
-                Some(AUTH_TIMEOUT),
+                Some(self.config.auth_timeout),
                 false,
             )
             .await?;
@@ -934,7 +923,7 @@ impl Ikev2Service {
             ResponderAuth::Final,
         )?;
 
-        let proposal = Self::parse_esp_proposal(&response, context.esp_spi)?;
+        let proposal = self.parse_esp_proposal(&response, context.esp_spi)?;
         self.session.init_from_child_sa(proposal)?;
 
         if let Some(lifetime) = response
@@ -1004,7 +993,7 @@ impl Ikev2Service {
         self.transport.send_request(&request).await?;
 
         let mut retransmission = Retransmission::new(
-            timeout.unwrap_or(self.socket_timeout),
+            timeout.unwrap_or(self.config.exchange_timeout),
             retransmit && !self.transport.is_reliable(),
         );
 
@@ -1129,20 +1118,20 @@ impl Ikev2Service {
 
         payloads.extend([
             Payload::SecurityAssociation(SecurityAssociationPayload {
-                proposals: Self::build_esp_proposals(spi),
+                proposals: self.config.build_esp_proposals(spi),
             }),
             Payload::Nonce(BasicPayload::new(nonce.clone())),
             Payload::TrafficSelectorInitiator(TrafficSelectorPayload {
-                selectors: vec![TrafficSelector::any_ipv4()],
+                selectors: self.config.ts_i.clone(),
             }),
             Payload::TrafficSelectorResponder(TrafficSelectorPayload {
-                selectors: vec![TrafficSelector::any_ipv4()],
+                selectors: self.config.ts_r.clone(),
             }),
         ]);
 
         let response = self.exchange(ExchangeType::CreateChildSa, payloads, None, true).await?;
 
-        let proposal = Self::parse_esp_proposal(&response, spi)?;
+        let proposal = self.parse_esp_proposal(&response, spi)?;
         let peer_nonce = Self::nonce_of(&response)?;
 
         self.session.rekey_child_sa(proposal, &nonce, &peer_nonce, true)?;
@@ -1212,7 +1201,7 @@ impl Ikev2Service {
     pub async fn renew_office_mode(&mut self, address: Ipv4Addr) -> anyhow::Result<OfficeModeLease> {
         debug!("Renewing the office mode lease on {}", address);
 
-        let payloads = vec![Payload::Configuration(Self::build_config_request(Some(address), false))];
+        let payloads = vec![Payload::Configuration(self.config.build_renewal_request(address))];
 
         let response = self.exchange(ExchangeType::Informational, payloads, None, true).await?;
 
@@ -1583,11 +1572,12 @@ impl Ikev2Service {
                 proposals: vec![Self::echo_esp_proposal(spi, &proposal)],
             }),
             Payload::Nonce(BasicPayload::new(nonce.clone())),
+            // the peer is the initiator of this exchange, so its side of the tunnel is TSi
             Payload::TrafficSelectorInitiator(TrafficSelectorPayload {
-                selectors: vec![TrafficSelector::any_ipv4()],
+                selectors: self.config.ts_r.clone(),
             }),
             Payload::TrafficSelectorResponder(TrafficSelectorPayload {
-                selectors: vec![TrafficSelector::any_ipv4()],
+                selectors: self.config.ts_i.clone(),
             }),
         ];
 
@@ -1705,70 +1695,6 @@ impl Ikev2Service {
         self.transport.send(&response).await
     }
 
-    fn build_config_request(address: Option<Ipv4Addr>, with_session_cookie: bool) -> ConfigurationPayload {
-        let mut attributes = vec![ConfigurationAttribute {
-            attribute_type: ConfigurationAttributeType::InternalIp4Address,
-            data: address.map(|a| Bytes::copy_from_slice(&a.octets())).unwrap_or_default(),
-        }];
-
-        attributes.extend(
-            [
-                ConfigurationAttributeType::InternalIp4Netmask,
-                ConfigurationAttributeType::InternalIp4Dns,
-                ConfigurationAttributeType::InternalIp4Nbns,
-                ConfigurationAttributeType::InternalAddressExpiry,
-                ConfigurationAttributeType::CccDomainName,
-            ]
-            .map(ConfigurationAttribute::request),
-        );
-
-        if with_session_cookie {
-            attributes.extend([ConfigurationAttributeType::CccSessionCookie].map(ConfigurationAttribute::request));
-        }
-
-        ConfigurationPayload {
-            cfg_type: ConfigurationType::Request,
-            attributes,
-        }
-    }
-
-    fn build_esp_proposals(spi: u32) -> Vec<Proposal> {
-        let spi = Bytes::copy_from_slice(&spi.to_be_bytes());
-
-        let aead = Proposal {
-            proposal_num: 1,
-            protocol_id: ProtocolId::Esp,
-            spi: spi.clone(),
-            transforms: vec![
-                Transform::encryption(EncryptionAlgorithm::AesGcm16, Some(32)),
-                Transform::encryption(EncryptionAlgorithm::AesGcm16, Some(16)),
-                Transform::encryption(EncryptionAlgorithm::AesGcm12, Some(32)),
-                Transform::encryption(EncryptionAlgorithm::AesGcm12, Some(16)),
-                Transform::integrity(IntegrityAlgorithm::None),
-                Transform::esn(ExtendedSequenceNumbers::None),
-            ],
-        };
-
-        let cbc = Proposal {
-            proposal_num: 2,
-            protocol_id: ProtocolId::Esp,
-            spi,
-            transforms: vec![
-                Transform::encryption(EncryptionAlgorithm::AesCbc, Some(32)),
-                Transform::encryption(EncryptionAlgorithm::AesCbc, Some(16)),
-                Transform::encryption(EncryptionAlgorithm::DesEde3Cbc, None),
-                Transform::integrity(IntegrityAlgorithm::HmacSha512_256),
-                Transform::integrity(IntegrityAlgorithm::HmacSha384_192),
-                Transform::integrity(IntegrityAlgorithm::HmacSha256_128),
-                Transform::integrity(IntegrityAlgorithm::HmacSha1_96),
-                Transform::integrity(IntegrityAlgorithm::HmacMd5_96),
-                Transform::esn(ExtendedSequenceNumbers::None),
-            ],
-        };
-
-        vec![aead, cbc]
-    }
-
     fn is_eap_failure(response: &Ikev2Message) -> bool {
         response.payloads.iter().any(|p| match p {
             Payload::Eap(eap) => EapMessage::parse(&eap.data).is_ok_and(|eap| eap.code == EapCode::Failure),
@@ -1816,7 +1742,7 @@ impl Ikev2Service {
         Ok((id_r, certificates))
     }
 
-    fn parse_esp_proposal(response: &Ikev2Message, spi_i: u32) -> anyhow::Result<Ikev2EspProposal> {
+    fn parse_esp_proposal(&self, response: &Ikev2Message, spi_i: u32) -> anyhow::Result<Ikev2EspProposal> {
         let proposal = response
             .payloads
             .iter()
@@ -1826,10 +1752,16 @@ impl Ikev2Service {
             })
             .context("No SA payload in the response")?;
 
-        Ok(Ikev2EspProposal {
-            spi_i,
-            ..Self::esp_proposal_from(proposal)?
-        })
+        let chosen = Self::esp_proposal_from(proposal)?;
+        anyhow::ensure!(
+            self.config.offers_esp(&chosen),
+            "Responder chose {:?} with a {}-octet key and {:?} for the child SA, which we did not offer",
+            chosen.encryption,
+            chosen.key_len,
+            chosen.integrity
+        );
+
+        Ok(Ikev2EspProposal { spi_i, ..chosen })
     }
 
     fn esp_proposal_from(proposal: &Proposal) -> anyhow::Result<Ikev2EspProposal> {
@@ -1980,8 +1912,9 @@ mod tests {
         crypto::{CipherType, Crypto, DigestType, IcvLength},
         ikev2::{
             codec::{DirectionalKeys, Ikev2Codec, Ikev2Crypt},
-            model::{AuthMethod, PayloadType},
-            payload::{AuthenticationPayload, KeyExchangePayload},
+            config::{AUTH_TIMEOUT, DEFAULT_TIMEOUT},
+            model::{AuthMethod, ConfigurationType, PayloadType, PseudoRandomFunction},
+            payload::{AuthenticationPayload, ConfigurationAttribute, ConfigurationPayload, KeyExchangePayload},
         },
         message::IsakmpMessageCodec,
         model::Identity,
@@ -2080,7 +2013,7 @@ mod tests {
             losses,
             retransmissions: retransmissions.clone(),
         };
-        let service = Ikev2Service::new(Box::new(transport), service.session).unwrap();
+        let service = Ikev2Service::new(Box::new(transport), service.session, Ikev2Config::check_point()).unwrap();
         (service, script, retransmissions)
     }
 
@@ -2121,7 +2054,7 @@ mod tests {
             losses,
             retransmissions: retransmissions.clone(),
         };
-        let mut service = Ikev2Service::new(Box::new(transport), service.session).unwrap();
+        let mut service = Ikev2Service::new(Box::new(transport), service.session, Ikev2Config::check_point()).unwrap();
 
         service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
         service
@@ -2213,7 +2146,10 @@ mod tests {
 
         let transport = ScriptedTransport(script.clone());
 
-        (Ikev2Service::new(Box::new(transport), session).unwrap(), script)
+        (
+            Ikev2Service::new(Box::new(transport), session, Ikev2Config::check_point()).unwrap(),
+            script,
+        )
     }
 
     fn response(initiator_spi: u64, payloads: Vec<Payload>) -> Ikev2Message {
@@ -2519,7 +2455,7 @@ mod tests {
 
         // switched off, it is neither offered nor taken up
         let (mut service, script) = new_service(echoing);
-        service.set_fragmentation(false);
+        service.config.fragmentation = false;
         service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
         assert!(!offered(&script.requests()[0]));
         assert!(!service.session.fragmentation());
@@ -2568,7 +2504,7 @@ mod tests {
     /// and an HMAC in the same one could be answered with both.
     #[test]
     fn test_esp_proposals_keep_aead_separate() {
-        let proposals = Ikev2Service::build_esp_proposals(ESP_SPI_I);
+        let proposals = Ikev2Config::check_point().build_esp_proposals(ESP_SPI_I);
 
         assert_eq!(proposals.len(), 2);
 
@@ -2631,7 +2567,10 @@ mod tests {
             })],
         };
 
-        let proposal = Ikev2Service::parse_esp_proposal(&response, ESP_SPI_I).unwrap();
+        let proposal = new_service(|_| vec![])
+            .0
+            .parse_esp_proposal(&response, ESP_SPI_I)
+            .unwrap();
 
         assert_eq!(proposal.encryption, EncryptionAlgorithm::AesGcm16);
         assert_eq!(proposal.key_len, 32);
@@ -4659,5 +4598,409 @@ mod tests {
         let response = child_sa_response(&service, ExchangeType::Informational, 0, Vec::new());
         let err = service.handle_request(&response).await.unwrap_err().to_string();
         assert!(err.contains("Not a peer request"), "{err}");
+    }
+
+    /// The payloads of a request as `type: body` in hex, with what differs from run to run blanked: SPIs are
+    /// zeroed; keys, nonces, address hashes, certificates and signatures are emptied.
+    fn pinned(message: &Ikev2Message) -> Vec<String> {
+        message
+            .payloads
+            .iter()
+            .cloned()
+            .map(|mut payload| {
+                match &mut payload {
+                    Payload::SecurityAssociation(sa) => {
+                        for proposal in &mut sa.proposals {
+                            proposal.spi = Bytes::from(vec![0; proposal.spi.len()]);
+                        }
+                    }
+                    Payload::KeyExchange(ke) => ke.data.clear(),
+                    Payload::Nonce(nonce) => nonce.data.clear(),
+                    Payload::Certificate(certificate) => certificate.data.clear(),
+                    Payload::Authentication(auth) => auth.data.clear(),
+                    Payload::Notify(notify) => {
+                        notify.spi = Bytes::from(vec![0; notify.spi.len()]);
+                        if matches!(
+                            notify.notify_type,
+                            NotifyType::NatDetectionSourceIp | NotifyType::NatDetectionDestinationIp
+                        ) {
+                            notify.data.clear();
+                        }
+                    }
+                    _ => {}
+                }
+                format!("{:?}: {}", payload.as_payload_type(), hex::encode(payload.to_bytes()))
+            })
+            .collect()
+    }
+
+    const PINNED_IKE_SA: &str = "SecurityAssociation: \
+         00000090010100100300000c0100000c800e01000300000c0100000c800e0080030000080100000303000008\
+         02000007030000080200000603000008020000050300000802000002030000080300000e030000080300000d\
+         030000080300000c030000080300000203000008040000020300000804000015030000080400001403000008\
+         04000013000000080400000e";
+    const PINNED_IKE_SA_GROUP_14: &str = "SecurityAssociation: \
+         00000090010100100300000c0100000c800e01000300000c0100000c800e0080030000080100000303000008\
+         02000007030000080200000603000008020000050300000802000002030000080300000e030000080300000d\
+         030000080300000c0300000803000002030000080400000e0300000804000015030000080400001403000008\
+         040000130000000804000002";
+    const PINNED_ESP_SA: &str = "SecurityAssociation: \
+         0200004c01030406000000000300000c01000014800e01000300000c01000014800e00800300000c01000013\
+         800e01000300000c01000013800e0080030000080300000000000008050000000000005c0203040900000000\
+         0300000c0100000c800e01000300000c0100000c800e00800300000801000003030000080300000e03000008\
+         0300000d030000080300000c030000080300000203000008030000010000000805000000";
+    const PINNED_TS_I: &str = "TrafficSelectorInitiator: 01000000070000100000ffff00000000ffffffff";
+    const PINNED_TS_R: &str = "TrafficSelectorResponder: 01000000070000100000ffff00000000ffffffff";
+
+    /// What every first IKE_AUTH request carries after the identity and its proof.
+    const PINNED_AUTH_TAIL: [&str; 9] = [
+        "Configuration: 0100000000010000000200000003000000040000000500004003000040450000",
+        PINNED_ESP_SA,
+        PINNED_TS_I,
+        PINNED_TS_R,
+        "Notify: 00004000",
+        "Notify: 0000400a",
+        "Notify: 0000400b",
+        "Notify: 0000a714280a093a636c69656e7454797065202854524143290a29",
+        "Notify: 00004014",
+    ];
+
+    fn pinned_auth(head: &[&'static str], extra: &[&'static str]) -> Vec<&'static str> {
+        [head, &PINNED_AUTH_TAIL, extra].concat()
+    }
+
+    // The `test_check_point_*` tests hold the bytes Check Point gateways are known to accept, recorded before
+    // the offer became configurable: a failure here is a wire change, not a stale expectation.
+
+    #[tokio::test]
+    async fn test_check_point_sa_init_is_pinned() {
+        let session = Ikev2Session::new(Identity::None, SessionType::Initiator).unwrap();
+        assert_eq!(session.dh_group(), GroupType::Oakley2);
+
+        let (mut service, script) =
+            new_service(|spi| vec![invalid_ke(spi, 14), sa_init_response(spi, DhGroup::Modp2048, false)]);
+        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+
+        let expected = |sa, ke| {
+            [
+                sa,
+                ke,
+                "Nonce: ",
+                "Notify: 00004004",
+                "Notify: 00004005",
+                "Notify: 0000402e",
+                "VendorId: defb99e69a9f1f6e06f15006b1f166ae",
+                "Notify: 0000a71d",
+            ]
+        };
+
+        let requests = script.requests();
+        assert_eq!(pinned(&requests[0]), expected(PINNED_IKE_SA, "KeyExchange: 00020000"));
+        assert_eq!(
+            pinned(&requests[1]),
+            expected(PINNED_IKE_SA_GROUP_14, "KeyExchange: 000e0000")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_check_point_password_auth_is_pinned() {
+        let (mut service, script) = authenticated_service().await;
+        service.do_auth(auth_request()).await.unwrap_err();
+        assert_eq!(
+            pinned(&script.requests()[1]),
+            pinned_auth(&["IdentificationInitiator: 0b000000746573747573657200"], &[])
+        );
+
+        // without a user name, the client identifies itself by its address
+        let (mut service, script) = authenticated_service().await;
+        let request = Ikev2AuthRequest {
+            username: String::new(),
+            ..auth_request()
+        };
+        service.do_auth(request).await.unwrap_err();
+        assert_eq!(
+            pinned(&script.requests()[1]),
+            pinned_auth(&["IdentificationInitiator: 010000000a000002"], &[])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_check_point_machine_auth_is_pinned() {
+        let (mut service, script, _key, _certificate) = machine_auth_service().await;
+        service.do_auth(machine_auth_request()).await.unwrap_err();
+        assert_eq!(
+            pinned(&script.requests()[1]),
+            pinned_auth(
+                &[
+                    "IdentificationInitiator: 0b000000574f524b53544154494f4e24",
+                    "Certificate: 04",
+                    "CertificateRequest: 04",
+                    "Authentication: 01000000",
+                ],
+                &["Notify: 0000a71d", "Notify: 00004015"],
+            )
+        );
+    }
+
+    /// A service keyed for IKE_AUTH with the user's own certificate.
+    async fn user_certificate_service() -> (Ikev2Service, Script) {
+        let (Identity::Pkcs12 { data, password, .. }, _, _) = machine_identity() else {
+            unreachable!()
+        };
+        let identity = Identity::Pkcs12 {
+            data,
+            password,
+            hybrid_auth: false,
+        };
+
+        let (mut service, script) =
+            new_service_for(identity, |spi| vec![sa_init_response(spi, DhGroup::Modp1024, false)]);
+        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        service
+            .session
+            .set_sa_init_octets(false, Bytes::from_static(b"IKE_SA_INIT request octets"));
+        service
+            .session
+            .set_sa_init_octets(true, Bytes::from_static(b"IKE_SA_INIT response octets"));
+
+        (service, script)
+    }
+
+    #[tokio::test]
+    async fn test_check_point_user_certificate_auth_is_pinned() {
+        let (mut service, script) = user_certificate_service().await;
+        service.do_auth(auth_request()).await.unwrap_err();
+        assert_eq!(
+            pinned(&script.requests()[1]),
+            pinned_auth(
+                &[
+                    "IdentificationInitiator: \
+                     0900000030223120301e06035504030c17776f726b73746174696f6e2e6578616d706c652e636f6d",
+                    "Certificate: 04",
+                    "Authentication: 01000000",
+                ],
+                &[],
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_check_point_established_exchanges_are_pinned() {
+        let (mut service, script) = service_with_child_sa().await;
+
+        script.push(child_sa_response(
+            &service,
+            ExchangeType::CreateChildSa,
+            4,
+            child_sa_payloads(),
+        ));
+        script.push(child_sa_response(&service, ExchangeType::Informational, 5, vec![]));
+        service.rekey_child_sa().await.unwrap();
+        assert_eq!(
+            pinned(&script.requests()[4]),
+            [
+                "Notify: 0304400900000000",
+                PINNED_ESP_SA,
+                "Nonce: ",
+                PINNED_TS_I,
+                PINNED_TS_R
+            ]
+        );
+
+        service.renew_office_mode(OFFICE_IP).await.unwrap_err();
+        assert_eq!(
+            pinned(script.requests().last().unwrap()),
+            ["Configuration: 0100000000010004ac100a020002000000030000000400000005000040030000"]
+        );
+
+        let mut payloads = vec![Payload::Notify(NotifyPayload {
+            protocol_id: ProtocolId::Esp,
+            spi: Bytes::copy_from_slice(&service.session.esp_out().spi.to_be_bytes()),
+            notify_type: NotifyType::RekeySa,
+            data: Bytes::default(),
+        })];
+        payloads.extend(child_sa_payloads());
+        let request = peer_request(
+            service.session.initiator_spi(),
+            service.session.responder_spi(),
+            ExchangeType::CreateChildSa,
+            0,
+            payloads,
+        );
+        service.handle_request(&request).await.unwrap();
+        assert_eq!(
+            pinned(script.requests().last().unwrap()),
+            [
+                "SecurityAssociation: \
+                 0000002801030403000000000300000c0100000c800e0100030000080300000c0000000805000000",
+                "Nonce: ",
+                PINNED_TS_I,
+                PINNED_TS_R,
+            ]
+        );
+    }
+
+    /// A config with nothing of Check Point in it, and nothing left at a value the profile shares.
+    fn standard_config() -> Ikev2Config {
+        let subnet = |net: u8| TrafficSelector {
+            start_address: Bytes::copy_from_slice(&[10, net, 0, 0]),
+            end_address: Bytes::copy_from_slice(&[10, net, 255, 255]),
+            ..TrafficSelector::any_ipv4()
+        };
+
+        Ikev2Config {
+            dh_groups: vec![DhGroup::Ecp256, DhGroup::Modp2048],
+            id_i: Some(IdentificationPayload {
+                id_type: IdentificationType::Fqdn,
+                data: Bytes::from_static(b"client.example.com"),
+            }),
+            id_r: Some(IdentificationPayload {
+                id_type: IdentificationType::Fqdn,
+                data: Bytes::from_static(b"gw.example.com"),
+            }),
+            ts_i: vec![subnet(1)],
+            ts_r: vec![subnet(2)],
+            ..Ikev2Config::default()
+        }
+    }
+
+    /// Takes a Modp1024 session through IKE_SA_INIT with [`standard_config`].
+    async fn standard_service(identity: Identity) -> (Ikev2Service, Script) {
+        let (mut service, script) =
+            new_service_for(identity, |spi| vec![sa_init_response(spi, DhGroup::Ecp256, false)]);
+        service.config = standard_config();
+        service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+        service
+            .session
+            .set_sa_init_octets(false, Bytes::from_static(b"request"));
+        service
+            .session
+            .set_sa_init_octets(true, Bytes::from_static(b"response"));
+        (service, script)
+    }
+
+    #[tokio::test]
+    async fn test_standard_config_sends_no_check_point_payloads() {
+        let (mut service, script) = standard_service(Identity::None).await;
+        service.do_auth(auth_request()).await.unwrap_err();
+
+        let requests = script.requests();
+
+        let (init, auth) = (&requests[0], &requests[1]);
+        assert!(sent_payload(init, PayloadType::VendorId).is_none());
+        for request in [init, auth] {
+            assert!(
+                request
+                    .notifies()
+                    .all(|n| !matches!(n.notify_type, NotifyType::CpRaUsingMachineAuth | NotifyType::CccAuth))
+            );
+        }
+
+        // the session was created for Modp1024, which this config does not allow
+        let Some(Payload::KeyExchange(ke)) = sent_payload(init, PayloadType::KeyExchange) else {
+            panic!("no KE payload")
+        };
+        assert_eq!(ke.dh_group, DhGroup::Ecp256);
+        let Some(Payload::SecurityAssociation(sa)) = sent_payload(init, PayloadType::SecurityAssociation) else {
+            panic!("no SA payload")
+        };
+        let groups = sa.proposals[0].transforms.iter().filter_map(Transform::as_dh_group);
+        assert_eq!(groups.collect::<Vec<_>>(), [DhGroup::Ecp256, DhGroup::Modp2048]);
+
+        let config = standard_config();
+        assert_eq!(
+            auth.payloads[0],
+            Payload::IdentificationInitiator(config.id_i.clone().unwrap())
+        );
+        assert_eq!(
+            auth.payloads[1],
+            Payload::IdentificationResponder(config.id_r.clone().unwrap())
+        );
+        assert_eq!(Ikev2Service::traffic_selectors_of(auth, true), Some(config.ts_i));
+        assert_eq!(Ikev2Service::traffic_selectors_of(auth, false), Some(config.ts_r));
+    }
+
+    #[tokio::test]
+    async fn test_responder_identity_goes_before_the_signature() {
+        let (identity, _, _) = machine_identity();
+        let (mut service, script) = standard_service(identity).await;
+        service.do_auth(machine_auth_request()).await.unwrap_err();
+
+        let types = script.requests()[1]
+            .payloads
+            .iter()
+            .map(Payload::as_payload_type)
+            .take(5)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            types,
+            [
+                PayloadType::IdentificationInitiator,
+                PayloadType::Certificate,
+                PayloadType::CertificateRequest,
+                PayloadType::IdentificationResponder,
+                PayloadType::Authentication,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_user_name_is_nul_terminated_for_check_point_only() {
+        let (mut service, _) = new_service(|_| vec![]);
+        assert_eq!(service.user_identity("user").data, Bytes::from_static(b"user\0"));
+
+        service.config = Ikev2Config::default();
+        assert_eq!(service.user_identity("user").data, Bytes::from_static(b"user"));
+    }
+
+    /// INVALID_KE_PAYLOAD is not authenticated: whoever sends it must not pick a group we left out.
+    #[tokio::test]
+    async fn test_sa_init_refuses_a_group_that_is_not_offered() {
+        let (mut service, script) = new_service(|spi| vec![invalid_ke(spi, 2)]);
+        service.config = standard_config();
+
+        let err = service.do_sa_init(LOCAL, GATEWAY).await.unwrap_err().to_string();
+
+        assert!(err.contains("not offered"), "{err}");
+        assert_eq!(script.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_child_sa_refuses_an_algorithm_that_is_not_offered() {
+        let (mut service, script) = service_with_child_sa().await;
+        let before = service.session.esp_in();
+
+        // the gateway answers with AES-CBC, supported but not in this offer
+        service.config.esp_proposals.truncate(1);
+        script.push(child_sa_response(
+            &service,
+            ExchangeType::CreateChildSa,
+            4,
+            child_sa_payloads(),
+        ));
+
+        let err = service.create_child_sa().await.unwrap_err().to_string();
+        assert!(err.contains("did not offer"), "{err}");
+        assert_eq!(service.session.esp_in(), before);
+    }
+
+    #[tokio::test]
+    async fn test_peer_rekey_is_answered_with_the_selectors_swapped() {
+        let (mut service, script) = service_with_child_sa().await;
+        let config = standard_config();
+        service.config = config.clone();
+
+        let request = peer_request(
+            service.session.initiator_spi(),
+            service.session.responder_spi(),
+            ExchangeType::CreateChildSa,
+            0,
+            child_sa_payloads(),
+        );
+        service.answer_child_sa_rekey(&request).await.unwrap();
+
+        let answer = script.requests().last().unwrap().clone();
+        assert_eq!(Ikev2Service::traffic_selectors_of(&answer, true), Some(config.ts_r));
+        assert_eq!(Ikev2Service::traffic_selectors_of(&answer, false), Some(config.ts_i));
     }
 }

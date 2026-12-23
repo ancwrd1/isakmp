@@ -10,6 +10,7 @@ use bytes::Bytes;
 use clap::{Parser, Subcommand, ValueEnum};
 use isakmp::{
     ikev2::{
+        config::Ikev2Config,
         service::{Ikev2AuthRequest, Ikev2Service, Ikev2Step},
         session::Ikev2Session,
     },
@@ -208,7 +209,7 @@ async fn main() -> anyhow::Result<()> {
     let session = Ikev2Session::new(identity, SessionType::Initiator)?;
     let transport = Box::new(UdpTransport::new(Arc::new(udp), session.new_codec()));
 
-    let mut service = Ikev2Service::new(transport, session.clone())?;
+    let mut service = Ikev2Service::new(transport, session.clone(), Ikev2Config::check_point())?;
 
     let sa_init = service.do_sa_init(local, gateway).await?;
 

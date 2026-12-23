@@ -48,7 +48,7 @@ src/
   rfc1751.rs      key_to_english for the hybrid-auth word list
   transport.rs    IsakmpTransport<M>, CheckInformational; udp + tcpt impls
   ikev1/          codec, message, model, payload, service, session
-  ikev2/          codec, message, model, payload, service, session, eap
+  ikev2/          codec, config, message, model, payload, service, session, eap
 tests/            integration tests + binary fixtures (mm.bin, ip-udp-esp.bin)
 examples/         cp-ikev1.rs, cp-ikev2.rs — CLI clients against a live gateway
 ```
@@ -86,6 +86,12 @@ retransmitted on UDP, but the replies to authentication factors are not. `Ikev2S
 office mode and the child SA, so the API is `do_sa_init`, then `do_auth` driving
 a caller loop over `Ikev2Step::NeedsChallenge`, plus `rekey_child_sa`,
 `create_child_sa`, `renew_office_mode`, `poll_request`/`handle_request`.
+
+What `Ikev2Service` offers comes from `Ikev2Config` (`ikev2/config.rs`), never from
+constants in the service. `Ikev2Config::check_point()` is the Check Point profile,
+`Ikev2Config::default()` the one for standard gateways. Anything Check Point-specific
+goes behind the `check_point` field, and the `test_check_point_*_pinned` tests hold that
+profile's exact payloads: do not update them without a live gateway run.
 
 ## Conventions
 
