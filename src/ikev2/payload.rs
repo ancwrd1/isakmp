@@ -8,7 +8,7 @@ use std::{
 use anyhow::Context;
 use byteorder::{BigEndian, ReadBytesExt};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use openssl::x509::X509Name;
+use openssl::x509::{X509, X509Name};
 use tracing::trace;
 
 use crate::{
@@ -343,6 +343,43 @@ impl IdentificationPayload {
         Self::new(IdentificationType::KeyId, id)
     }
 
+    /// Whether both name the same peer. Names are compared without regard to case.
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        if self.id_type != other.id_type {
+            return false;
+        }
+        match self.id_type {
+            IdentificationType::Fqdn | IdentificationType::Rfc822Address => self.data.eq_ignore_ascii_case(&other.data),
+            IdentificationType::DerAsn1Dn => match (X509Name::from_der(&self.data), X509Name::from_der(&other.data)) {
+                (Ok(ours), Ok(theirs)) => ours.try_cmp(&theirs).is_ok_and(|order| order.is_eq()),
+                _ => false,
+            },
+            _ => self.data == other.data,
+        }
+    }
+
+    /// Whether a certificate is for this identity (RFC 4945 §3.1): it is the subject, or a subject alternative
+    /// name of the same kind. A `KEY_ID` is never in a certificate.
+    pub(crate) fn is_in_certificate(&self, certificate: &X509) -> anyhow::Result<bool> {
+        if self.id_type == IdentificationType::DerAsn1Dn {
+            return Ok(self.matches(&Self::dn(certificate.subject_name().to_der()?)));
+        }
+
+        let data = self.data.as_ref();
+        Ok(certificate.subject_alt_names().is_some_and(|names| {
+            names.iter().any(|name| match self.id_type {
+                IdentificationType::Fqdn => name
+                    .dnsname()
+                    .is_some_and(|name| dns_name_covers(name.as_bytes(), data)),
+                IdentificationType::Rfc822Address => name
+                    .email()
+                    .is_some_and(|email| email.as_bytes().eq_ignore_ascii_case(data)),
+                IdentificationType::Ipv4Address | IdentificationType::Ipv6Address => name.ipaddress() == Some(data),
+                _ => false,
+            })
+        }))
+    }
+
     /// Whether the data is what the type calls for. Types this crate has no constructor for are not checked.
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         match self.id_type {
@@ -361,6 +398,18 @@ impl IdentificationPayload {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// Whether a DNS name in a certificate covers `host`: they are the same, or a wildcard stands for all of the
+/// leftmost label (RFC 6125 §6.4.3).
+fn dns_name_covers(name: &[u8], host: &[u8]) -> bool {
+    match name.strip_prefix(b"*.") {
+        Some(domain) => host
+            .iter()
+            .position(|octet| *octet == b'.')
+            .is_some_and(|dot| dot > 0 && host[dot + 1..].eq_ignore_ascii_case(domain)),
+        None => name.eq_ignore_ascii_case(host),
     }
 }
 
@@ -1361,5 +1410,60 @@ mod tests {
             ts_type: TrafficSelectorType::Ipv6AddrRange,
             ..any.clone()
         }));
+    }
+
+    #[test]
+    fn test_identity_in_certificate() {
+        use openssl::{
+            asn1::Asn1Time,
+            hash::MessageDigest,
+            pkey::PKey,
+            rsa::Rsa,
+            x509::{X509NameBuilder, extension::SubjectAlternativeName},
+        };
+
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let name = |cn| {
+            let mut name = X509NameBuilder::new().unwrap();
+            name.append_entry_by_text("CN", cn).unwrap();
+            name.build()
+        };
+        let mut builder = X509::builder().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name("cn.example.com")).unwrap();
+        builder.set_issuer_name(&name("cn.example.com")).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        builder.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+        let names = SubjectAlternativeName::new()
+            .dns("gw.example.com")
+            .dns("*.vpn.example.com")
+            .email("gw@example.com")
+            .ip("192.0.2.1")
+            .build(&builder.x509v3_context(None, None))
+            .unwrap();
+        builder.append_extension(names).unwrap();
+        builder.sign(&key, MessageDigest::sha256()).unwrap();
+        let certificate = builder.build();
+
+        let dn = |cn| IdentificationPayload::dn(name(cn).to_der().unwrap());
+        for (id, expected) in [
+            (IdentificationPayload::fqdn("GW.example.com"), true),
+            (IdentificationPayload::fqdn("a.vpn.example.com"), true),
+            (IdentificationPayload::fqdn("a.b.vpn.example.com"), false),
+            (IdentificationPayload::fqdn("vpn.example.com"), false),
+            (IdentificationPayload::fqdn(".vpn.example.com"), false),
+            // the common name is not a DNS name, nor is an address of another kind
+            (IdentificationPayload::fqdn("cn.example.com"), false),
+            (IdentificationPayload::fqdn("gw@example.com"), false),
+            (IdentificationPayload::email("gw@example.com"), true),
+            (IdentificationPayload::ipv4(Ipv4Addr::new(192, 0, 2, 1)), true),
+            (IdentificationPayload::ipv4(Ipv4Addr::new(192, 0, 2, 2)), false),
+            (IdentificationPayload::key_id("gw.example.com"), false),
+            (dn("cn.example.com"), true),
+            (dn("other"), false),
+        ] {
+            assert_eq!(id.is_in_certificate(&certificate).unwrap(), expected, "{id:?}");
+        }
     }
 }

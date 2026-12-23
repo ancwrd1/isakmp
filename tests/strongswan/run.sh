@@ -20,7 +20,7 @@ certs=$(mktemp -d)
 cleanup() {
     status=$?
     if [ $status != 0 ]; then
-        "$engine" logs "$name" 2>&1 | tail -n 300 || true
+        "$engine" logs "$name" 2>&1 | tail -n 3000 || true
     fi
     "$engine" kill "$name" >/dev/null 2>&1 || true
     "$engine" rm -f "$name" >/dev/null 2>&1 || true

@@ -2,8 +2,8 @@ use std::{
     collections::HashMap,
     net::Ipv4Addr,
     sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -121,13 +121,74 @@ pub enum EspEncapType {
     Udp,
 }
 
+const REPLAY_WINDOW_WORDS: usize = 16;
+/// How far behind the newest packet one may be and still be accepted, in packets. RFC 4303 §3.4.3 wants at least
+/// 32; a data path in user space reorders more than a kernel's.
+const REPLAY_WINDOW: u32 = REPLAY_WINDOW_WORDS as u32 * 64;
+
+/// The sequence numbers received on an SA (RFC 4303 §3.4.3), as a ring of bits indexed by the number itself.
+#[derive(Default)]
+struct ReplayWindow {
+    newest: u32,
+    seen: [u64; REPLAY_WINDOW_WORDS],
+}
+
+impl ReplayWindow {
+    fn bit(seq: u32) -> (usize, u64) {
+        ((seq / 64) as usize % REPLAY_WINDOW_WORDS, 1 << (seq % 64))
+    }
+
+    fn check(&self, seq: u32) -> anyhow::Result<()> {
+        // the first packet of an SA is number 1
+        anyhow::ensure!(seq != 0, "ESP packet with sequence number 0");
+        if seq > self.newest {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.newest - seq < REPLAY_WINDOW,
+            "ESP packet {seq} is too old, the newest is {}",
+            self.newest
+        );
+        let (word, bit) = Self::bit(seq);
+        anyhow::ensure!(self.seen[word] & bit == 0, "Replayed ESP packet {seq}");
+        Ok(())
+    }
+
+    /// Records an authenticated packet, unless another with its number got here first.
+    fn accept(&mut self, seq: u32) -> anyhow::Result<()> {
+        self.check(seq)?;
+        if seq > self.newest {
+            if seq - self.newest >= REPLAY_WINDOW {
+                self.seen = Default::default();
+            } else {
+                for skipped in self.newest + 1..seq {
+                    let (word, bit) = Self::bit(skipped);
+                    self.seen[word] &= !bit;
+                }
+            }
+            self.newest = seq;
+        }
+        let (word, bit) = Self::bit(seq);
+        self.seen[word] |= bit;
+        Ok(())
+    }
+}
+
+struct EspSa {
+    installed: Instant,
+    params: Arc<EspCryptMaterial>,
+    replay: Mutex<ReplayWindow>,
+}
+
 pub struct EspCodec {
-    params: HashMap<u32, (Instant, Arc<EspCryptMaterial>)>,
+    params: HashMap<u32, EspSa>,
     src: Ipv4Addr,
     dst: Ipv4Addr,
-    seq_counter: AtomicU32,
+    // wider than the number it counts, so that it cannot wrap around to one already used
+    seq_counter: AtomicU64,
     encap_type: EspEncapType,
     out_spi: Option<u32>,
+    replay_protection: bool,
 }
 
 impl EspCodec {
@@ -136,32 +197,57 @@ impl EspCodec {
             params: HashMap::new(),
             src,
             dst,
-            seq_counter: AtomicU32::new(1),
+            seq_counter: AtomicU64::new(1),
             encap_type,
             out_spi: None,
+            replay_protection: true,
         }
     }
 
-    pub fn add_params(&mut self, spi: u32, params: Arc<EspCryptMaterial>, ttl: Duration) {
-        self.params
-            .retain(|_, (timestamp, _)| (*timestamp + ttl) > Instant::now());
+    /// Whether [`EspCodec::decode`] refuses packets that were received before, or that are too old to tell. On by
+    /// default.
+    pub fn set_replay_protection(&mut self, enabled: bool) {
+        self.replay_protection = enabled;
+    }
 
-        self.params.insert(spi, (Instant::now(), params));
-        self.out_spi = Some(spi);
-        self.seq_counter.store(1, Ordering::SeqCst);
+    pub fn add_params(&mut self, spi: u32, params: Arc<EspCryptMaterial>, ttl: Duration) {
+        self.params.retain(|_, sa| sa.installed + ttl > Instant::now());
+        self.install(spi, params);
     }
 
     pub fn set_params(&mut self, spi: u32, params: Arc<EspCryptMaterial>) {
-        self.params.clear();
-        self.params.insert(spi, (Instant::now(), params));
-        self.out_spi = Some(spi);
-        self.seq_counter.store(1, Ordering::SeqCst);
+        self.params.retain(|installed, _| *installed == spi);
+        self.install(spi, params);
+    }
+
+    /// The numbering starts over with the keys and never without: a number used twice under one key gives away
+    /// what an AEAD cipher protects, and an old packet would pass for a new one.
+    fn install(&mut self, spi: u32, params: Arc<EspCryptMaterial>) {
+        let known = self.params.get_mut(&spi).filter(|sa| sa.params == params);
+        let is_outbound = self.out_spi == Some(spi) && known.is_some();
+
+        match known {
+            Some(sa) => sa.installed = Instant::now(),
+            None => {
+                let sa = EspSa {
+                    installed: Instant::now(),
+                    params,
+                    replay: Mutex::default(),
+                };
+                self.params.insert(spi, sa);
+            }
+        }
+
+        if !is_outbound {
+            self.out_spi = Some(spi);
+            self.seq_counter.store(1, Ordering::SeqCst);
+        }
     }
 
     fn current_outbound(&self) -> anyhow::Result<(u32, &Arc<EspCryptMaterial>)> {
         let spi = self.out_spi.context("No ESP parameters")?;
-        let (_, params) = self.params.get(&spi).context("No ESP parameters")?;
-        Ok((spi, params))
+        let sa = self.params.get(&spi).context("No ESP parameters")?;
+        Ok((spi, &sa.params))
     }
 
     pub fn decode(&self, data: &[u8]) -> anyhow::Result<Bytes> {
@@ -211,9 +297,19 @@ impl EspCodec {
         let spi = esp.get_spi();
         let seq = esp.get_seq();
 
-        let (_, params) = self.params.get(&spi).context("Invalid SPI")?;
+        let sa = self.params.get(&spi).context("Invalid SPI")?;
+        let replay = || sa.replay.lock().unwrap_or_else(|e| e.into_inner());
 
-        Ok(self.open(params, spi, seq, esp.payload())?.into())
+        // RFC 4303 §3.4.3: checked first to save the decryption, but recorded only once authenticated
+        if self.replay_protection {
+            replay().check(seq)?;
+        }
+        let data = self.open(&sa.params, spi, seq, esp.payload())?;
+        if self.replay_protection {
+            replay().accept(seq)?;
+        }
+
+        Ok(data.into())
     }
 
     /// Authenticate and decrypt one ESP payload, which is `IV || ciphertext ||
@@ -243,6 +339,8 @@ impl EspCodec {
     /// sequence number together with the ESP payload.
     fn seal(&self, params: &EspCryptMaterial, spi: u32, data: &[u8]) -> anyhow::Result<(u32, Vec<u8>)> {
         let seq = self.seq_counter.fetch_add(1, Ordering::SeqCst);
+        // RFC 4303 §3.3.3
+        let seq = u32::try_from(seq).context("The ESP sequence numbers are used up, the child SA needs a rekey")?;
         let aad = aad(spi, seq);
 
         let payload = if params.cipher.is_aead() {
@@ -580,6 +678,89 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn test_replayed_packets_are_refused() {
+        let mut codec = gcm_codec(IcvLength::Sixteen);
+        let packets = (0..REPLAY_WINDOW + 2)
+            .map(|_| codec.encode(b"payload").unwrap())
+            .collect::<Vec<_>>();
+
+        // out of order, but each once
+        for index in [2, 0, 1, 70, 5, 69] {
+            codec.decode(&packets[index]).unwrap();
+            let err = codec.decode(&packets[index]).unwrap_err().to_string();
+            assert!(err.contains("Replayed"), "{err}");
+        }
+
+        // a forgery does not move the window
+        let mut forged = packets[80].to_vec();
+        forged[4..8].copy_from_slice(&(u32::MAX - 1).to_be_bytes());
+        assert!(codec.decode(&forged).is_err());
+
+        // installing the same SA again forgets nothing
+        let params = codec.params[&0x01020304].params.clone();
+        codec.set_params(0x01020304, params.clone());
+        codec.add_params(0x01020304, params, SPI_EXPIRATION_TIME);
+        assert!(codec.decode(&packets[2]).is_err());
+
+        codec.decode(packets.last().unwrap()).unwrap();
+        // the oldest number still in the window, and the one before it: neither has been received
+        assert_eq!(
+            codec.params[&0x01020304].replay.lock().unwrap().newest,
+            REPLAY_WINDOW + 2
+        );
+        codec.params[&0x01020304].replay.lock().unwrap().check(4).unwrap();
+        codec.decode(&packets[3]).unwrap();
+        let err = codec.decode(&packets[1]).unwrap_err().to_string();
+        assert!(err.contains("too old"), "{err}");
+
+        codec.set_replay_protection(false);
+        codec.decode(&packets[1]).unwrap();
+        codec.decode(&packets[1]).unwrap();
+    }
+
+    /// Against a plain record of what was received, over jumps of every size around the window's.
+    #[test]
+    fn test_replay_window_matches_a_simple_model() {
+        let mut window = ReplayWindow::default();
+        let mut seen = std::collections::HashSet::new();
+        let mut newest = 0u32;
+        for _ in 0..200_000 {
+            let seq = (newest + rand::random::<u32>() % 40)
+                .saturating_sub(rand::random::<u32>() % (REPLAY_WINDOW + 60))
+                + if rand::random::<u32>().is_multiple_of(500) {
+                    REPLAY_WINDOW - 2 + rand::random::<u32>() % 5
+                } else {
+                    0
+                };
+            let expected = seq != 0 && (seq > newest || newest - seq < REPLAY_WINDOW) && !seen.contains(&seq);
+            assert_eq!(window.accept(seq).is_ok(), expected, "{seq} after {newest}");
+            if expected {
+                seen.insert(seq);
+                newest = newest.max(seq);
+            }
+        }
+    }
+
+    #[test]
+    fn test_sequence_numbers_do_not_repeat() {
+        let mut codec = gcm_codec(IcvLength::Sixteen);
+        let params = codec.params[&0x01020304].params.clone();
+        let seq = |codec: &EspCodec| EspPacket::new(&codec.encode(b"x").unwrap()).unwrap().get_seq();
+
+        assert_eq!(seq(&codec), 1);
+        codec.set_params(0x01020304, params);
+        assert_eq!(seq(&codec), 2);
+        // other keys start over
+        codec.set_params(0x01020304, Arc::new(gcm_params(IcvLength::Sixteen)));
+        assert_eq!(seq(&codec), 1);
+
+        codec.seq_counter.store(u64::from(u32::MAX), Ordering::SeqCst);
+        assert_eq!(seq(&codec), u32::MAX);
+        assert!(codec.encode(b"x").is_err());
+        assert!(codec.encode(b"x").is_err());
     }
 
     fn gcm_params(icv_len: IcvLength) -> EspCryptMaterial {

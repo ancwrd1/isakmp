@@ -38,6 +38,24 @@ pub struct EspProposal {
     pub integrity: Vec<IntegrityAlgorithm>,
 }
 
+impl IkeProposal {
+    pub(crate) fn offers_encryption(&self, transform: &Transform) -> bool {
+        self.encryption.iter().any(|(algorithm, key_len)| {
+            transform.as_encryption() == Some(*algorithm) && key_len.map(usize::from) == transform.key_len()
+        })
+    }
+
+    pub(crate) fn offers_prf(&self, transform: &Transform) -> bool {
+        transform.as_prf().is_some_and(|prf| self.prf.contains(&prf))
+    }
+
+    pub(crate) fn offers_integrity(&self, transform: &Transform) -> bool {
+        transform
+            .as_integrity()
+            .is_some_and(|integrity| self.integrity.contains(&integrity))
+    }
+}
+
 impl EspProposal {
     fn offers(&self, chosen: &Ikev2EspProposal) -> bool {
         let encryption = self
@@ -86,11 +104,17 @@ pub struct Ikev2Config {
     /// Offered in every IKE proposal, in order of preference. The session's group leads the offer, as the KE
     /// payload is for it; a session whose group is not listed here switches to the first that is.
     pub dh_groups: Vec<DhGroup>,
+    /// Groups for a key exchange of its own (perfect forward secrecy) in every child SA but the first, in order of
+    /// preference; the session's group leads if it is among them. With [`DhGroup::None`] among them the gateway may
+    /// do without. When empty we offer none, and answer a gateway that asks for one with [`Self::dh_groups`].
+    pub pfs_groups: Vec<DhGroup>,
     /// Our identity. `None` takes it from the credentials: the certificate's subject, or the user name as a
     /// `KEY_ID`, or our address when there is no user name. In machine authentication it is the user's.
     /// A gateway that matches certificates to identities wants the certificate's subject or an alternative name.
     pub id_i: Option<IdentificationPayload>,
-    /// The identity we ask the responder to assume (RFC 7296 §1.2). It is sent, not checked against the answer.
+    /// The identity we ask the responder to assume (RFC 7296 §1.2). A login fails if it answers with another.
+    /// Without it, a responder whose certificate is validated by its issuer must have its identity in that
+    /// certificate; the Check Point profile only logs when it is not.
     pub id_r: Option<IdentificationPayload>,
     /// Our side of the tunnel, which the gateway may narrow.
     pub ts_i: Vec<TrafficSelector>,
@@ -157,7 +181,21 @@ impl Default for Ikev2Config {
                     integrity,
                 },
             ],
-            dh_groups: vec![DhGroup::Ecp521, DhGroup::Ecp384, DhGroup::Ecp256, DhGroup::Modp2048],
+            dh_groups: vec![
+                DhGroup::Curve25519,
+                DhGroup::Ecp521,
+                DhGroup::Ecp384,
+                DhGroup::Ecp256,
+                DhGroup::Modp2048,
+            ],
+            pfs_groups: vec![
+                DhGroup::Curve25519,
+                DhGroup::Ecp521,
+                DhGroup::Ecp384,
+                DhGroup::Ecp256,
+                DhGroup::Modp2048,
+                DhGroup::None,
+            ],
             id_i: None,
             id_r: None,
             // we propose everything and let the gateway narrow it
@@ -194,6 +232,15 @@ impl Ikev2Config {
             check_point: Some(CheckPointExtensions::default()),
             // their client does not offer any, and signs with method 1
             signature_hashes: Vec::new(),
+            dh_groups: vec![
+                DhGroup::Ecp521,
+                DhGroup::Ecp384,
+                DhGroup::Ecp256,
+                DhGroup::Modp2048,
+                DhGroup::Modp1024,
+            ],
+            // their rekeys have only been seen without
+            pfs_groups: Vec::new(),
             ..Self::default()
         };
 
@@ -201,7 +248,6 @@ impl Ikev2Config {
         config.ike_proposals[0].encryption.push(triple_des);
         config.esp_proposals[1].encryption.push(triple_des);
         config.esp_proposals[1].integrity.push(IntegrityAlgorithm::HmacMd5_96);
-        config.dh_groups.push(DhGroup::Modp1024);
 
         config
     }
@@ -243,6 +289,10 @@ impl Ikev2Config {
             group.to_group_type()?;
         }
 
+        for group in self.pfs_groups.iter().filter(|group| **group != DhGroup::None) {
+            group.to_group_type()?;
+        }
+
         for hash in &self.signature_hashes {
             anyhow::ensure!(hash.is_supported(), "Unsupported signature hash {hash:?}");
         }
@@ -250,8 +300,9 @@ impl Ikev2Config {
         Ok(())
     }
 
-    /// The IKE_SA_INIT offer, led in each proposal by the group our KE payload is for.
-    pub(crate) fn build_ike_proposals(&self, our_group: DhGroup) -> Vec<Proposal> {
+    /// The offer for an IKE SA, led in each proposal by the group our KE payload is for. The SPI is empty in
+    /// IKE_SA_INIT, whose header has it already, and that of the new SA in a rekey (RFC 7296 §3.3.1).
+    pub(crate) fn build_ike_proposals(&self, our_group: DhGroup, spi: Bytes) -> Vec<Proposal> {
         let groups = std::iter::once(our_group)
             .chain(self.dh_groups.iter().copied().filter(|group| *group != our_group))
             .collect::<Vec<_>>();
@@ -261,8 +312,7 @@ impl Ikev2Config {
             .map(|(proposal_num, proposal)| Proposal {
                 proposal_num,
                 protocol_id: ProtocolId::Ike,
-                // RFC 7296 §3.3.1: the IKE SA's SPIs are in the header already
-                spi: Bytes::default(),
+                spi: spi.clone(),
                 transforms: encryption_transforms(&proposal.encryption)
                     .chain(proposal.prf.iter().copied().map(Transform::prf))
                     .chain(proposal.integrity.iter().copied().map(Transform::integrity))
@@ -281,7 +331,14 @@ impl Ikev2Config {
         }
     }
 
-    pub(crate) fn build_esp_proposals(&self, spi: u32) -> Vec<Proposal> {
+    /// The offer for a child SA. `ke_group` leads the groups when there is a KE payload; IKE_AUTH has none, and
+    /// so names no groups (RFC 7296 §1.2).
+    pub(crate) fn build_esp_proposals(&self, spi: u32, ke_group: Option<DhGroup>) -> Vec<Proposal> {
+        let groups = ke_group.map(|ours| {
+            std::iter::once(ours).chain(self.pfs_groups.iter().copied().filter(move |group| *group != ours))
+        });
+        let groups = groups.into_iter().flatten().collect::<Vec<_>>();
+
         (1..)
             .zip(&self.esp_proposals)
             .map(|(proposal_num, proposal)| Proposal {
@@ -290,10 +347,27 @@ impl Ikev2Config {
                 spi: Bytes::copy_from_slice(&spi.to_be_bytes()),
                 transforms: encryption_transforms(&proposal.encryption)
                     .chain(proposal.integrity.iter().copied().map(Transform::integrity))
+                    .chain(groups.iter().copied().map(Transform::dh_group))
                     .chain([Transform::esn(ExtendedSequenceNumbers::None)])
                     .collect(),
             })
             .collect()
+    }
+
+    /// The group of our KE payload for a child SA, `None` to go without.
+    pub(crate) fn pfs_group(&self, session_group: DhGroup) -> Option<DhGroup> {
+        let mut groups = self.pfs_groups.iter().copied().filter(|group| *group != DhGroup::None);
+        // the gateway is known to support the session's
+        if self.pfs_groups.contains(&session_group) {
+            Some(session_group)
+        } else {
+            groups.next()
+        }
+    }
+
+    /// Whether a child SA may do without a key exchange of its own.
+    pub(crate) fn pfs_is_optional(&self) -> bool {
+        self.pfs_groups.is_empty() || self.pfs_groups.contains(&DhGroup::None)
     }
 
     pub(crate) fn offers_esp(&self, chosen: &Ikev2EspProposal) -> bool {
@@ -422,7 +496,8 @@ mod tests {
     #[test]
     fn test_unusable_offers_are_rejected() {
         type Break = fn(&mut Ikev2Config);
-        let cases: [(&str, Break); 13] = [
+        let cases: [(&str, Break); 14] = [
+            ("unsupported PFS group", |c| c.pfs_groups.push(DhGroup::Modp768)),
             ("SHA-1 signatures", |c| {
                 c.signature_hashes.push(SignatureHashAlgorithm::Sha1)
             }),
@@ -477,7 +552,7 @@ mod tests {
         assert_eq!(config.offered_ike_proposal(0), None);
         assert_eq!(config.offered_ike_proposal(3), None);
 
-        let built = config.build_ike_proposals(DhGroup::Ecp256);
+        let built = config.build_ike_proposals(DhGroup::Ecp256, Bytes::default());
         assert_eq!(built.iter().map(|p| p.proposal_num).collect::<Vec<_>>(), [1, 2]);
     }
 

@@ -251,11 +251,11 @@ impl EspCryptMaterial {
     }
 }
 
-/// How to validate internal gateway certificate during IKE AUTH exchange
-#[derive(Debug, Clone, Default, Eq, PartialEq)]
+/// How to validate internal gateway certificate during IKE AUTH exchange. There is no default: a login without
+/// validation has to say so.
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub enum IkeCertificateValidation {
-    /// No certificate validation
-    #[default]
+    /// No certificate validation, which lets anyone on the path pose as the gateway
     None,
     /// By RFC1751-encoded fingerprints
     Fingerprints(Vec<String>),

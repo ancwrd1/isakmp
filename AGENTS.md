@@ -86,7 +86,8 @@ ID; anything else is set aside for `poll_request`. Our requests are
 retransmitted on UDP, but the replies to authentication factors are not. `Ikev2Service` cannot mirror it: IKE_AUTH absorbs auth, MFA,
 office mode and the child SA, so the API is `do_sa_init`, then `do_auth` driving
 a caller loop over `Ikev2Step::NeedsChallenge`, plus `rekey_child_sa`,
-`create_child_sa`, `renew_office_mode`, `poll_request`/`handle_request`.
+`create_child_sa`, `rekey_ike_sa`, `check_liveness`, `renew_office_mode`,
+`poll_request`/`handle_request`. A rekey the peer starts is held to the same configuration as ours.
 
 What `Ikev2Service` offers comes from `Ikev2Config` (`ikev2/config.rs`), never from
 constants in the service. `Ikev2Config::check_point()` is the Check Point profile,
@@ -148,7 +149,7 @@ profile's exact payloads: do not update them without a live gateway run.
   harness for new exchange logic.
 - `tests/strongswan.rs` logs in to a real strongSwan (PSK, RSA/ECDSA/Ed25519
   certificates, EAP-GTC, EAP-MSCHAPv2),
-  pings through the tunnel and rekeys it. The tests are `#[ignore]`d; run them with
+  pings through the tunnel and rekeys both SAs, with and without PFS. The tests are `#[ignore]`d; run them with
   `tests/strongswan/run.sh`, which needs docker or podman (rootless works) and takes
   seconds once the image is built. A CI job of its own runs it. Run it after any
   change to `ikev2/` or `esp.rs`.

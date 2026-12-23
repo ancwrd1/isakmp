@@ -10,10 +10,11 @@ use std::{
 
 use bytes::Bytes;
 use isakmp::{
+    crypto::GroupType,
     esp::{EspCodec, EspEncapType},
     ikev2::{
         config::Ikev2Config,
-        model::{ConfigurationAttributeType, EapType},
+        model::{ConfigurationAttributeType, DhGroup, EapType},
         payload::{IdentificationPayload, TrafficSelector},
         service::{AuthResult, Ikev2AuthRequest, Ikev2Service, Ikev2Step, PeerRequest},
         session::Ikev2Session,
@@ -64,15 +65,17 @@ fn config(id: &str) -> Ikev2Config {
             Ipv4Addr::new(10, 98, 0, 255),
         )],
         force_udp_encapsulation: true,
+        // the gateway does not have the first, so that every login goes through INVALID_KE_PAYLOAD
+        dh_groups: vec![DhGroup::Ecp521, DhGroup::Ecp256],
         ..Ikev2Config::default()
     }
 }
 
 fn auth_request() -> Ikev2AuthRequest {
+    let roots = vec![certificate_file("ca.der").into()];
     Ikev2AuthRequest {
-        certificate_validation: IkeCertificateValidation::TrustedIssuers(vec![certificate_file("ca.der").into()]),
         server_name: Some("gw.example.com".to_owned()),
-        ..Default::default()
+        ..Ikev2AuthRequest::new(IkeCertificateValidation::TrustedIssuers(roots))
     }
 }
 
@@ -154,7 +157,7 @@ impl Client {
         false
     }
 
-    /// Pings, rekeys the child SA, pings through the new one and closes the IKE SA.
+    /// Pings, rekeys the child SA and then the IKE SA, pinging in between, and closes the IKE SA.
     async fn exercise(mut self, source: Ipv4Addr) {
         assert!(self.ping(source).await, "no echo through the first child SA");
 
@@ -166,6 +169,18 @@ impl Client {
         assert_ne!(before.1.sk_e, after.1.sk_e);
 
         assert!(self.ping(source).await, "no echo through the rekeyed child SA");
+
+        self.service.check_liveness().await.unwrap();
+        let before = (self.session.initiator_spi(), self.session.responder_spi());
+        self.service.rekey_ike_sa().await.unwrap();
+        assert_ne!(self.session.initiator_spi(), before.0);
+        assert_ne!(self.session.responder_spi(), before.1);
+        assert!(!self.session.is_previous_sa(before.0, before.1));
+
+        // a child SA from the new IKE SA's keys
+        self.service.check_liveness().await.unwrap();
+        self.service.rekey_child_sa().await.unwrap();
+        assert!(self.ping(source).await, "no echo after the IKE SA rekey");
 
         self.service.delete_ike_sa().await.unwrap();
     }
@@ -397,7 +412,17 @@ async fn test_wrong_eap_gtc_password_is_refused() {
 #[tokio::test]
 #[ignore = "needs a gateway, see tests/strongswan/run.sh"]
 async fn test_gateway_rekeys_the_child_sa() {
-    let mut client = Client::connect(pre_shared_key("a shared key"), config("psk-rekey@example.com")).await;
+    gateway_child_rekey("psk-rekey@example.com").await;
+}
+
+#[tokio::test]
+#[ignore = "needs a gateway, see tests/strongswan/run.sh"]
+async fn test_gateway_rekeys_the_child_sa_with_forward_secrecy() {
+    gateway_child_rekey("psk-rekey-pfs@example.com").await;
+}
+
+async fn gateway_child_rekey(id: &str) {
+    let mut client = Client::connect(pre_shared_key("a shared key"), config(id)).await;
     let source = assigned_address(&client.login().await);
     assert!(client.ping(source).await);
 
@@ -418,6 +443,94 @@ async fn test_gateway_rekeys_the_child_sa() {
     assert_ne!(client.session.esp_in().spi, before);
     assert!(client.ping(source).await, "no echo through the rekeyed child SA");
     client.service.delete_ike_sa().await.unwrap();
+}
+
+/// X25519 for the IKE SA, and child SAs that take it and a group the client does not guess.
+#[tokio::test]
+#[ignore = "needs a gateway, see tests/strongswan/run.sh"]
+async fn test_perfect_forward_secrecy() {
+    for id in ["psk-x25519@example.com", "psk-ecp384@example.com"] {
+        let config = Ikev2Config {
+            // the gateway has to take part
+            pfs_groups: vec![DhGroup::Curve25519, DhGroup::Ecp384],
+            dh_groups: vec![DhGroup::Curve25519],
+            ..config(id)
+        };
+        let mut client = Client::connect(pre_shared_key("a shared key"), config).await;
+        let result = client.login().await;
+        assert_eq!(client.session.dh_group(), GroupType::X25519);
+        client.exercise(assigned_address(&result)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a gateway, see tests/strongswan/run.sh"]
+async fn test_gateway_without_forward_secrecy_is_refused() {
+    let config = Ikev2Config {
+        pfs_groups: vec![DhGroup::Curve25519],
+        ..config("psk@example.com")
+    };
+    let mut client = Client::connect(pre_shared_key("a shared key"), config).await;
+    client.login().await;
+    let err = client.service.rekey_child_sa().await.unwrap_err().to_string();
+    assert!(err.contains("NoProposalChosen"), "{err}");
+}
+
+/// The gateway replaces the IKE SA, and the tunnel goes on with keys from the new one.
+#[tokio::test]
+#[ignore = "needs a gateway, see tests/strongswan/run.sh"]
+async fn test_gateway_rekeys_the_ike_sa() {
+    let mut client = Client::connect(pre_shared_key("a shared key"), config("psk-rekey-ike@example.com")).await;
+    let source = assigned_address(&client.login().await);
+
+    let before = client.session.initiator_spi();
+    let mut outcomes = Vec::new();
+    while outcomes.len() < 2 {
+        let request = client
+            .service
+            .poll_request(Duration::from_secs(10))
+            .await
+            .unwrap()
+            .expect("the gateway did not rekey");
+        outcomes.push(client.service.handle_request(&request).await.unwrap());
+    }
+
+    // the Delete is of the SA just replaced
+    assert_eq!(outcomes, [PeerRequest::IkeSaRekeyed, PeerRequest::Other]);
+    assert_ne!(client.session.initiator_spi(), before);
+    client.service.check_liveness().await.unwrap();
+    assert!(client.ping(source).await);
+    client.service.rekey_child_sa().await.unwrap();
+    assert!(
+        client.ping(source).await,
+        "no echo through a child SA of the new IKE SA"
+    );
+    client.service.delete_ike_sa().await.unwrap();
+}
+
+/// Without an expected identity, the gateway's has to be in its certificate.
+#[tokio::test]
+#[ignore = "needs a gateway, see tests/strongswan/run.sh"]
+async fn test_gateway_identity_is_checked() {
+    for (id, id_r, accepted) in [
+        ("gtc@example.com", None, true),
+        ("wrong-id@example.com", None, false),
+        ("wrong-id@example.com", Some("other.example.com"), true),
+    ] {
+        let config = Ikev2Config {
+            id_r: id_r.map(IdentificationPayload::fqdn),
+            ..config(id)
+        };
+        let mut client = Client::connect(Identity::None, config).await;
+        let result = client.service.do_auth(auth_request()).await;
+        match result {
+            Ok(_) => assert!(accepted, "{id} {id_r:?}"),
+            Err(e) => {
+                assert!(!accepted, "{id} {id_r:?}: {e:#}");
+                assert!(e.to_string().contains("not in its certificate"), "{e}");
+            }
+        }
+    }
 }
 
 /// Why `force_udp_encapsulation` exists: with no NAT, strongSwan does not send ESP to the IKE socket.

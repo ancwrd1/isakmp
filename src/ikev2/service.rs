@@ -15,7 +15,9 @@ use tokio::time::{Instant, error::Elapsed};
 use tracing::{debug, trace, warn};
 
 use crate::{
-    certs::{ClientCertificate, certificate_authority_hashes, find_by_key_hash, validate_peer_certificates},
+    certs::{
+        ClientCertificate, certificate_authority_hashes, find_by_key_hash, from_der_or_pem, validate_peer_certificates,
+    },
     crypto::GroupType,
     ikev2::{
         config::{IkeProposal, Ikev2Config},
@@ -32,7 +34,7 @@ use crate::{
             NotifyPayload, Payload, Proposal, SecurityAssociationPayload, TrafficSelector, TrafficSelectorPayload,
             Transform,
         },
-        session::{Ikev2Session, ResponderAuth},
+        session::{Ikev2Session, KeyExchange, ResponderAuth},
         signature::SignaturePolicy,
     },
     message::IKEV2_VERSION,
@@ -50,6 +52,8 @@ const CERTREQ_HASH_LEN: usize = 20;
 pub struct ExchangeRejected {
     pub exchange_type: ExchangeType,
     pub notify_type: NotifyType,
+    /// The group an INVALID_KE_PAYLOAD asks for.
+    pub dh_group: Option<DhGroup>,
 }
 
 impl std::fmt::Display for ExchangeRejected {
@@ -158,7 +162,7 @@ impl Ikev2Service {
         let our_group = DhGroup::from(self.session.dh_group());
 
         let sa = Payload::SecurityAssociation(SecurityAssociationPayload {
-            proposals: self.config.build_ike_proposals(our_group),
+            proposals: self.config.build_ike_proposals(our_group, Bytes::default()),
         });
 
         // RFC 7296 §2.23: a responder that does not find its peer's address in the hash takes it to be behind a
@@ -264,11 +268,8 @@ impl Ikev2Service {
 
             match response.error_notify() {
                 Some(NotifyType::InvalidKePayload) => {
-                    let group = response
-                        .notifies()
-                        .find(|n| n.notify_type == NotifyType::InvalidKePayload)
-                        .filter(|n| n.data.len() >= 2)
-                        .map(|n| u16::from_be_bytes([n.data[0], n.data[1]]))
+                    let group = Self::wanted_group(&response)
+                        .map(u16::from)
                         .context("INVALID_KE_PAYLOAD without a group")?;
 
                     let group_type = GroupType::from_group_id(group)?;
@@ -399,6 +400,11 @@ impl Ikev2Service {
         }
     }
 
+    fn wanted_group(response: &Ikev2Message) -> Option<DhGroup> {
+        let data = &response.find_notify(NotifyType::InvalidKePayload)?.data;
+        data.first_chunk().map(|group| u16::from_be_bytes(*group).into())
+    }
+
     fn parse_sa_init(&self, response: &Ikev2Message) -> anyhow::Result<(Ikev2SaProposal, Bytes, Bytes)> {
         let proposal = response
             .payloads
@@ -409,55 +415,7 @@ impl Ikev2Service {
             })
             .context("No SA payload in the IKE_SA_INIT response")?;
 
-        let IkeProposal {
-            encryption: offered_encryption,
-            prf: offered_prf,
-            integrity: offered_integrity,
-        } = self
-            .config
-            .offered_ike_proposal(proposal.proposal_num)
-            .with_context(|| {
-                format!(
-                    "Responder chose proposal {}, which we did not offer",
-                    proposal.proposal_num
-                )
-            })?;
-
-        let encryption_transform = self
-            .choose(proposal, TransformType::EncryptionAlgorithm, &|transform| {
-                offered_encryption.iter().any(|(algorithm, key_len)| {
-                    u16::from(*algorithm) == transform.transform_id && key_len.map(usize::from) == transform.key_len()
-                })
-            })
-            .context("Responder returned no encryption transform we offered")?;
-
-        let encryption = encryption_transform
-            .as_encryption()
-            .context("No encryption transform in the chosen proposal")?;
-
-        // 3DES has a fixed key length and so carries no attribute for it.
-        let key_len = encryption_transform.key_len().unwrap_or(match encryption {
-            EncryptionAlgorithm::DesEde3Cbc => 24,
-            _ => 0,
-        });
-
-        let prf = self
-            .choose(proposal, TransformType::PseudoRandomFunction, &|transform| {
-                offered_prf
-                    .iter()
-                    .any(|algorithm| u16::from(*algorithm) == transform.transform_id)
-            })
-            .and_then(Transform::as_prf)
-            .context("Responder returned no PRF transform we offered")?;
-
-        let integrity = self
-            .choose(proposal, TransformType::IntegrityAlgorithm, &|transform| {
-                offered_integrity
-                    .iter()
-                    .any(|algorithm| u16::from(*algorithm) == transform.transform_id)
-            })
-            .and_then(Transform::as_integrity)
-            .unwrap_or(IntegrityAlgorithm::None);
+        let chosen = self.negotiated_ike_proposal(proposal)?;
 
         let key_exchange = response
             .payloads
@@ -483,11 +441,8 @@ impl Ikev2Service {
         let sa_proposal = Ikev2SaProposal {
             initiator_spi: response.initiator_spi,
             responder_spi: response.responder_spi,
-            encryption,
-            key_len,
-            prf,
-            integrity,
             dh_group: key_exchange.dh_group,
+            ..chosen
         };
 
         let nonce = response
@@ -500,6 +455,64 @@ impl Ikev2Service {
             .context("No nonce payload in the IKE_SA_INIT response")?;
 
         Ok((sa_proposal, key_exchange.data.clone(), nonce))
+    }
+
+    /// The algorithms a responder chose from our offer. The SPIs are left at zero.
+    fn negotiated_ike_proposal(&self, proposal: &Proposal) -> anyhow::Result<Ikev2SaProposal> {
+        let offered = self
+            .config
+            .offered_ike_proposal(proposal.proposal_num)
+            .with_context(|| {
+                format!(
+                    "Responder chose proposal {}, which we did not offer",
+                    proposal.proposal_num
+                )
+            })?;
+
+        let encryption_transform = self
+            .choose(proposal, TransformType::EncryptionAlgorithm, &|transform| {
+                offered.offers_encryption(transform)
+            })
+            .context("Responder returned no encryption transform we offered")?;
+
+        let encryption = encryption_transform
+            .as_encryption()
+            .context("No encryption transform in the chosen proposal")?;
+
+        let prf = self
+            .choose(proposal, TransformType::PseudoRandomFunction, &|transform| {
+                offered.offers_prf(transform)
+            })
+            .and_then(Transform::as_prf)
+            .context("Responder returned no PRF transform we offered")?;
+
+        let integrity = self
+            .choose(proposal, TransformType::IntegrityAlgorithm, &|transform| {
+                offered.offers_integrity(transform)
+            })
+            .and_then(Transform::as_integrity)
+            .unwrap_or(IntegrityAlgorithm::None);
+
+        Ok(Ikev2SaProposal {
+            initiator_spi: 0,
+            responder_spi: 0,
+            encryption,
+            key_len: Self::key_len_of(encryption_transform, encryption),
+            prf,
+            integrity,
+            dh_group: proposal
+                .find(TransformType::DiffieHellmanGroup)
+                .and_then(Transform::as_dh_group)
+                .unwrap_or(DhGroup::None),
+        })
+    }
+
+    /// 3DES has a fixed key length and so carries no attribute for it.
+    fn key_len_of(transform: &Transform, encryption: EncryptionAlgorithm) -> usize {
+        transform.key_len().unwrap_or(match encryption {
+            EncryptionAlgorithm::DesEde3Cbc => 24,
+            _ => 0,
+        })
     }
 
     fn choose<'a>(
@@ -542,7 +555,7 @@ impl Ikev2Service {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Ikev2AuthRequest {
     pub username: String,
     /// The CCC auth blob, sent only with the Check Point extensions
@@ -554,6 +567,21 @@ pub struct Ikev2AuthRequest {
     pub server_name: Option<String>,
     /// Gateway address the certificate must be valid for, under trusted-anchor validation
     pub server_ip: Option<Ipv4Addr>,
+}
+
+impl Ikev2AuthRequest {
+    /// A request with nothing but the choice of how to validate the gateway's certificate, which every login has
+    /// to make. [`IkeCertificateValidation::TrustedIssuers`] needs a server name or address as well.
+    pub fn new(certificate_validation: IkeCertificateValidation) -> Self {
+        Self {
+            username: String::new(),
+            auth_blob: String::new(),
+            machine_name: None,
+            certificate_validation,
+            server_name: None,
+            server_ip: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -756,6 +784,7 @@ impl Ikev2Service {
             )
             .await?;
         }
+        self.check_responder_identity(&id_r, &certificates, &request.certificate_validation)?;
 
         self.auth = Some(AuthContext {
             id_i,
@@ -885,7 +914,7 @@ impl Ikev2Service {
 
         payloads.extend([
             Payload::SecurityAssociation(SecurityAssociationPayload {
-                proposals: self.config.build_esp_proposals(esp_spi),
+                proposals: self.config.build_esp_proposals(esp_spi, None),
             }),
             Payload::TrafficSelectorInitiator(TrafficSelectorPayload {
                 selectors: self.config.ts_i.clone(),
@@ -966,6 +995,41 @@ impl Ikev2Service {
         debug!("Responder authenticated with {:?}", auth.auth_method);
 
         Ok((id_r, certificates))
+    }
+
+    /// Holds the identity the responder claims to the one we expect, or else to its certificate: any other
+    /// certificate by the same issuer would authenticate as well. An unvalidated certificate proves nothing, one
+    /// pinned by its fingerprint needs no name, and a pre-shared key login has none.
+    fn check_responder_identity(
+        &self,
+        id_r: &IdentificationPayload,
+        certificates: &[Bytes],
+        validation: &IkeCertificateValidation,
+    ) -> anyhow::Result<()> {
+        if let Some(expected) = &self.config.id_r {
+            anyhow::ensure!(
+                expected.matches(id_r),
+                "Responder identifies itself as {id_r:?}, expected {expected:?}"
+            );
+            return Ok(());
+        }
+
+        if !matches!(validation, IkeCertificateValidation::TrustedIssuers(_)) || self.session.has_pre_shared_key() {
+            return Ok(());
+        }
+
+        let certificate = certificates.first().context("No certificate to hold IDr to")?;
+        if id_r.is_in_certificate(&from_der_or_pem(certificate)?)? {
+            return Ok(());
+        }
+
+        // what Check Point gateways put in IDr has not been observed to follow the certificate
+        anyhow::ensure!(
+            self.config.check_point.is_some(),
+            "Responder identifies itself as {id_r:?}, which is not in its certificate"
+        );
+        warn!("Responder identifies itself as {id_r:?}, which is not in its certificate");
+        Ok(())
     }
 
     pub async fn step(&mut self, answer: Bytes) -> anyhow::Result<Ikev2Step> {
@@ -1165,7 +1229,8 @@ impl Ikev2Service {
             context.final_auth,
         )?;
 
-        let proposal = self.parse_esp_proposal(&response, context.esp_spi)?;
+        // the first child SA has the key exchange of IKE_SA_INIT (RFC 7296 §1.2)
+        let (proposal, _) = self.parse_esp_proposal(&response, context.esp_spi)?;
         let ts_i = self
             .negotiated_selectors(&response, true)?
             .context("No TSi payload in the final IKE_AUTH response")?;
@@ -1235,11 +1300,39 @@ impl Ikev2Service {
         timeout: Option<Duration>,
         retransmit: bool,
     ) -> anyhow::Result<Ikev2Message> {
+        let sa = (self.session.initiator_spi(), self.session.responder_spi());
         let message_id = self.message_id;
 
-        let initiator_spi = self.session.initiator_spi();
-        let responder_spi = self.session.responder_spi();
+        let response = self
+            .exchange_on(sa, message_id, exchange_type, payloads, timeout, retransmit)
+            .await?;
 
+        // a rejection is still the response, so the Message ID is spent: reusing it
+        // would only fetch the peer's cached answer to the rejected request
+        self.message_id += 1;
+
+        if let Some(notify_type) = response.error_notify() {
+            return Err(ExchangeRejected {
+                exchange_type,
+                notify_type,
+                dh_group: Self::wanted_group(&response),
+            }
+            .into());
+        }
+
+        Ok(response)
+    }
+
+    /// An exchange on the IKE SA with the given SPIs. Returns the response whether or not it is a rejection.
+    async fn exchange_on(
+        &mut self,
+        (initiator_spi, responder_spi): (u64, u64),
+        message_id: u32,
+        exchange_type: ExchangeType,
+        payloads: Vec<Payload>,
+        timeout: Option<Duration>,
+        retransmit: bool,
+    ) -> anyhow::Result<Ikev2Message> {
         let request = Ikev2Message {
             initiator_spi,
             responder_spi,
@@ -1257,7 +1350,7 @@ impl Ikev2Service {
             retransmit && !self.transport.is_reliable(),
         );
 
-        let response = loop {
+        loop {
             let response = self.receive_response(&mut retransmission).await?;
 
             if response.exchange_type == ExchangeType::Informational && !response.is_response() {
@@ -1270,7 +1363,21 @@ impl Ikev2Service {
                 continue;
             }
 
-            if response.message_id != message_id {
+            // Whatever its Message ID, which counts the peer's requests and not ours. RFC 7296 §2.25: one that
+            // crosses ours is to be tried again. A Check Point gateway has not been seen to be told so; without
+            // an answer it sends the request again, for `poll_request` to find.
+            if !response.is_response() {
+                debug!("Peer sent a {:?} request during our exchange", response.exchange_type);
+                if response.exchange_type == ExchangeType::CreateChildSa && self.config.check_point.is_none() {
+                    self.reject(&response, NotifyType::TemporaryFailure, Bytes::default())
+                        .await?;
+                }
+                continue;
+            }
+
+            if response.message_id != message_id
+                || (response.initiator_spi, response.responder_spi) != (initiator_spi, responder_spi)
+            {
                 warn!(
                     "Ignoring a response for message {} while waiting for {}",
                     response.message_id, message_id
@@ -1278,22 +1385,8 @@ impl Ikev2Service {
                 continue;
             }
 
-            break response;
-        };
-
-        // a rejection is still the response, so the Message ID is spent: reusing it
-        // would only fetch the peer's cached answer to the rejected request
-        self.message_id += 1;
-
-        if let Some(notify_type) = response.error_notify() {
-            return Err(ExchangeRejected {
-                exchange_type,
-                notify_type,
-            }
-            .into());
+            return Ok(response);
         }
-
-        Ok(response)
     }
 
     /// Receives the next message before the request's deadline, sending the outstanding request again
@@ -1359,10 +1452,118 @@ impl Ikev2Service {
         self.establish_child_sa(None).await
     }
 
+    /// Runs `exchange` with a KE payload for `group`, and once more for every other group of `offered` the peer
+    /// asks for instead (RFC 7296 §1.3).
+    async fn create_child_sa_exchange(
+        &mut self,
+        mut group: DhGroup,
+        offered: &[DhGroup],
+        payloads: impl Fn(&Self, &KeyExchange, DhGroup) -> anyhow::Result<Vec<Payload>>,
+    ) -> anyhow::Result<(Ikev2Message, KeyExchange, DhGroup)> {
+        let mut tried = Vec::new();
+
+        loop {
+            let ours = KeyExchange::new(group)?;
+            let request = payloads(self, &ours, group)?;
+            tried.push(group);
+
+            match self.exchange(ExchangeType::CreateChildSa, request, None, true).await {
+                Ok(response) => return Ok((response, ours, group)),
+                Err(e) => {
+                    let wanted = e
+                        .downcast_ref::<ExchangeRejected>()
+                        .filter(|rejected| rejected.notify_type == NotifyType::InvalidKePayload)
+                        .and_then(|rejected| rejected.dh_group)
+                        .filter(|wanted| offered.contains(wanted) && !tried.contains(wanted));
+                    match wanted {
+                        Some(wanted) if wanted != DhGroup::None => {
+                            debug!("Peer wants D-H group {wanted:?}, trying again");
+                            group = wanted;
+                        }
+                        _ => return Err(e),
+                    }
+                }
+            }
+        }
+    }
+
     async fn establish_child_sa(&mut self, replacing: Option<u32>) -> anyhow::Result<ChildSaResult> {
         let spi: u32 = random();
-        let nonce = Bytes::copy_from_slice(&random::<[u8; CHILD_SA_NONCE_SIZE]>());
 
+        let (response, nonce, key_exchange) = match self.config.pfs_group(self.session.dh_group().into()) {
+            None => {
+                let nonce = Bytes::copy_from_slice(&random::<[u8; CHILD_SA_NONCE_SIZE]>());
+                let payloads = self.child_sa_request(replacing, spi, &nonce, None);
+                let response = self.exchange(ExchangeType::CreateChildSa, payloads, None, true).await?;
+                (response, nonce, None)
+            }
+            Some(group) => {
+                let offered = self.config.pfs_groups.clone();
+                let (response, ours, group) = self
+                    .create_child_sa_exchange(group, &offered, |service, ours, group| {
+                        let key_exchange = KeyExchangePayload {
+                            dh_group: group,
+                            data: ours.public_key()?,
+                        };
+                        Ok(service.child_sa_request(replacing, spi, &ours.nonce(), Some(key_exchange)))
+                    })
+                    .await?;
+                (response, ours.nonce(), Some((ours, group)))
+            }
+        };
+
+        let (proposal, chosen_group) = self.parse_esp_proposal(&response, spi)?;
+        let shared_secret = match (chosen_group, &key_exchange) {
+            (DhGroup::None, None) => Bytes::new(),
+            (DhGroup::None, Some(_)) if self.config.pfs_is_optional() => {
+                debug!("Peer does without a key exchange for the child SA");
+                Bytes::new()
+            }
+            (DhGroup::None, Some(_)) => anyhow::bail!("Responder left out the key exchange of the child SA"),
+            (chosen, Some((ours, group))) if chosen == *group => {
+                let theirs = Self::key_exchange_of(&response).context("No KE payload in the child SA response")?;
+                anyhow::ensure!(
+                    theirs.dh_group == chosen,
+                    "Responder's KE payload is for {:?}",
+                    theirs.dh_group
+                );
+                ours.shared_secret(&theirs.data)?
+            }
+            (chosen, _) => {
+                anyhow::bail!("Responder chose {chosen:?} for the child SA, which our KE payload is not for")
+            }
+        };
+
+        let peer_nonce = Self::nonce_of(&response)?;
+        let result = ChildSaResult {
+            ts_i: self.negotiated_selectors(&response, true)?.unwrap_or_default(),
+            ts_r: self.negotiated_selectors(&response, false)?.unwrap_or_default(),
+        };
+
+        self.session
+            .rekey_child_sa(proposal, &shared_secret, &nonce, &peer_nonce, true)?;
+
+        debug!(
+            "Child SA established, IN SPI {:08x}, OUT SPI {:08x}, group {:?}",
+            self.session.esp_in().spi,
+            self.session.esp_out().spi,
+            chosen_group
+        );
+
+        if let Some(old_spi) = replacing {
+            self.delete_child_sa(old_spi).await?;
+        }
+
+        Ok(result)
+    }
+
+    fn child_sa_request(
+        &self,
+        replacing: Option<u32>,
+        spi: u32,
+        nonce: &Bytes,
+        key_exchange: Option<KeyExchangePayload>,
+    ) -> Vec<Payload> {
         let mut payloads = Vec::new();
 
         // RFC 7296 §3.10: the notify names the SA being replaced by the SPI its
@@ -1378,9 +1579,14 @@ impl Ikev2Service {
 
         payloads.extend([
             Payload::SecurityAssociation(SecurityAssociationPayload {
-                proposals: self.config.build_esp_proposals(spi),
+                proposals: self
+                    .config
+                    .build_esp_proposals(spi, key_exchange.as_ref().map(|ke| ke.dh_group)),
             }),
             Payload::Nonce(BasicPayload::new(nonce.clone())),
+        ]);
+        payloads.extend(key_exchange.map(Payload::KeyExchange));
+        payloads.extend([
             Payload::TrafficSelectorInitiator(TrafficSelectorPayload {
                 selectors: self.config.ts_i.clone(),
             }),
@@ -1389,28 +1595,124 @@ impl Ikev2Service {
             }),
         ]);
 
-        let response = self.exchange(ExchangeType::CreateChildSa, payloads, None, true).await?;
+        payloads
+    }
 
-        let proposal = self.parse_esp_proposal(&response, spi)?;
-        let peer_nonce = Self::nonce_of(&response)?;
-        let result = ChildSaResult {
-            ts_i: self.negotiated_selectors(&response, true)?.unwrap_or_default(),
-            ts_r: self.negotiated_selectors(&response, false)?.unwrap_or_default(),
+    fn key_exchange_of(message: &Ikev2Message) -> Option<&KeyExchangePayload> {
+        message.payloads.iter().find_map(|p| match p {
+            Payload::KeyExchange(ke) => Some(ke),
+            _ => None,
+        })
+    }
+
+    /// Replaces the IKE SA with one that has new keys, SPIs and Message IDs (RFC 7296 §1.3.2). The child SA moves
+    /// over as it is. When this fails, the old IKE SA is still the one in use.
+    ///
+    /// Not tried against a Check Point gateway, which starts these rekeys itself.
+    pub async fn rekey_ike_sa(&mut self) -> anyhow::Result<()> {
+        debug!("Rekeying the IKE SA");
+
+        let old_sa = (self.session.initiator_spi(), self.session.responder_spi());
+        let spi: u64 = random();
+        let offered = self.config.dh_groups.clone();
+        let session_group = DhGroup::from(self.session.dh_group());
+        let group = if offered.contains(&session_group) {
+            session_group
+        } else {
+            *offered.first().context("No D-H groups")?
         };
 
-        self.session.rekey_child_sa(proposal, &nonce, &peer_nonce, true)?;
+        let (response, ours, group) = self
+            .create_child_sa_exchange(group, &offered, |service, ours, group| {
+                Ok(vec![
+                    Payload::SecurityAssociation(SecurityAssociationPayload {
+                        proposals: service
+                            .config
+                            .build_ike_proposals(group, Bytes::copy_from_slice(&spi.to_be_bytes())),
+                    }),
+                    Payload::Nonce(BasicPayload::new(ours.nonce())),
+                    Payload::KeyExchange(KeyExchangePayload {
+                        dh_group: group,
+                        data: ours.public_key()?,
+                    }),
+                ])
+            })
+            .await?;
 
-        debug!(
-            "Child SA established, IN SPI {:08x}, OUT SPI {:08x}",
-            self.session.esp_in().spi,
-            self.session.esp_out().spi
+        let proposal = response
+            .payloads
+            .iter()
+            .find_map(|p| match p {
+                Payload::SecurityAssociation(sa) => sa.proposals.first(),
+                _ => None,
+            })
+            .context("No SA payload in the response")?;
+        anyhow::ensure!(
+            proposal.protocol_id == ProtocolId::Ike,
+            "Responder answered an IKE SA rekey with an {:?} proposal",
+            proposal.protocol_id
+        );
+        let chosen = self.negotiated_ike_proposal(proposal)?;
+        let key_exchange = Self::key_exchange_of(&response).context("No KE payload in the IKE SA rekey response")?;
+        anyhow::ensure!(
+            key_exchange.dh_group == group && chosen.dh_group == group,
+            "Responder chose {:?} with a KE payload for {:?}, ours was for {group:?}",
+            chosen.dh_group,
+            key_exchange.dh_group
         );
 
-        if let Some(old_spi) = replacing {
-            self.delete_child_sa(old_spi).await?;
-        }
+        let proposal = Ikev2SaProposal {
+            initiator_spi: spi,
+            responder_spi: Self::ike_spi_of(proposal)?,
+            ..chosen
+        };
+        let nonce = Self::nonce_of(&response)?;
+        let rekeyed = self
+            .session
+            .finish_ike_sa_rekey(ours, proposal, key_exchange.data.clone(), nonce)?;
 
-        Ok(result)
+        self.session.install_ike_sa(rekeyed);
+        let message_id = std::mem::take(&mut self.message_id);
+
+        debug!(
+            "IKE SA rekeyed, SPIs {:016x} {:016x}",
+            self.session.initiator_spi(),
+            self.session.responder_spi()
+        );
+
+        // RFC 7296 §2.8: whoever started the rekey deletes the old SA, on that SA. The new one is in use already,
+        // so a peer that does not answer has only its own copy left over.
+        let delete = vec![Payload::Delete(DeletePayload {
+            protocol_id: ProtocolId::Ike,
+            spi_size: 0,
+            spis: Vec::new(),
+        })];
+        if let Err(e) = self
+            .exchange_on(old_sa, message_id, ExchangeType::Informational, delete, None, true)
+            .await
+        {
+            warn!("Cannot delete the replaced IKE SA: {e:#}");
+        }
+        self.session.forget_previous_sa();
+
+        Ok(())
+    }
+
+    /// The 8-octet SPI of an IKE proposal in a rekey.
+    fn ike_spi_of(proposal: &Proposal) -> anyhow::Result<u64> {
+        let spi = <[u8; 8]>::try_from(proposal.spi.as_ref())
+            .map_err(|_| anyhow::anyhow!("{}-octet SPI, expected 8", proposal.spi.len()))?;
+        Ok(u64::from_be_bytes(spi))
+    }
+
+    /// Checks that the gateway still has the IKE SA, with an empty INFORMATIONAL exchange (RFC 7296 §2.4). An
+    /// error after [`Ikev2Config::exchange_timeout`] means that it does not, or cannot be reached.
+    pub async fn check_liveness(&mut self) -> anyhow::Result<()> {
+        self.exchange(ExchangeType::Informational, Vec::new(), None, true)
+            .await
+            .context("The gateway does not answer")?;
+
+        Ok(())
     }
 
     pub async fn delete_child_sa(&mut self, spi: u32) -> anyhow::Result<()> {
@@ -1623,7 +1925,7 @@ impl Ikev2Service {
             })
             .context("No KE payload in the IKE SA rekey request")?;
 
-        let (chosen, transforms) = match Self::select_ike_proposal(request, key_exchange.dh_group) {
+        let (chosen, transforms) = match self.select_ike_proposal(request, key_exchange.dh_group) {
             Ok(chosen) => chosen,
             Err(e) => {
                 warn!("Rejecting the IKE SA rekey: {e:#}");
@@ -1690,34 +1992,41 @@ impl Ikev2Service {
         Ok(PeerRequest::IkeSaRekeyed)
     }
 
-    /// The first IKE proposal we can key, with one transform of each type for the answer.
+    /// The first IKE proposal we would offer ourselves, with one transform of each type for the answer.
     fn select_ike_proposal(
+        &self,
         request: &Ikev2Message,
         ke_group: DhGroup,
     ) -> anyhow::Result<(ChosenIkeProposal, Vec<Transform>)> {
-        let proposals = request
-            .payloads
-            .iter()
-            .find_map(|p| match p {
-                Payload::SecurityAssociation(sa) => Some(&sa.proposals),
-                _ => None,
-            })
-            .context("No SA payload in the CREATE_CHILD_SA request")?;
-
         let mut reasons = Vec::new();
 
-        for proposal in proposals {
-            match Self::ike_proposal_from(proposal, ke_group) {
-                Ok(chosen) => return Ok(chosen),
-                Err(e) => reasons.push(format!("proposal {}: {e:#}", proposal.proposal_num)),
+        for proposal in Self::proposals_of(request)? {
+            for offer in &self.config.ike_proposals {
+                match self.match_ike_proposal(proposal, offer, ke_group) {
+                    Ok(chosen) => return Ok(chosen),
+                    Err(e) => reasons.push(format!("proposal {}: {e:#}", proposal.proposal_num)),
+                }
             }
         }
 
-        anyhow::bail!("No IKE proposal we can key: {}", reasons.join("; "))
+        anyhow::bail!("No IKE proposal we accept: {}", reasons.join("; "))
     }
 
-    fn ike_proposal_from(
+    fn proposals_of(request: &Ikev2Message) -> anyhow::Result<&[Proposal]> {
+        request
+            .payloads
+            .iter()
+            .find_map(|p| match p {
+                Payload::SecurityAssociation(sa) => Some(sa.proposals.as_slice()),
+                _ => None,
+            })
+            .context("No SA payload in the CREATE_CHILD_SA request")
+    }
+
+    fn match_ike_proposal(
+        &self,
         proposal: &Proposal,
+        offer: &IkeProposal,
         ke_group: DhGroup,
     ) -> anyhow::Result<(ChosenIkeProposal, Vec<Transform>)> {
         anyhow::ensure!(
@@ -1725,8 +2034,7 @@ impl Ikev2Service {
             "{:?} proposal",
             proposal.protocol_id
         );
-        let spi = <[u8; 8]>::try_from(proposal.spi.as_ref())
-            .map_err(|_| anyhow::anyhow!("{}-octet SPI, expected 8", proposal.spi.len()))?;
+        let initiator_spi = Self::ike_spi_of(proposal)?;
 
         let of_type = |transform_type| {
             proposal
@@ -1735,52 +2043,42 @@ impl Ikev2Service {
                 .filter(move |t: &&Transform| t.transform_type == transform_type)
         };
 
-        let (encryption_transform, encryption, key_len) = of_type(TransformType::EncryptionAlgorithm)
-            .find_map(|t| {
-                let encryption = t.as_encryption()?;
-                let key_len = t.key_len().unwrap_or(match encryption {
-                    EncryptionAlgorithm::DesEde3Cbc => 24,
-                    _ => 0,
-                });
-                encryption.to_cipher_type(key_len).ok()?;
-                Some((t, encryption, key_len))
-            })
-            .context("No encryption transform we support")?;
+        let encryption_transform = of_type(TransformType::EncryptionAlgorithm)
+            .find(|t| offer.offers_encryption(t))
+            .context("No encryption transform we offer")?;
+        let encryption = encryption_transform.as_encryption().context("No encryption")?;
 
         let prf_transform = of_type(TransformType::PseudoRandomFunction)
-            .find(|t| t.as_prf().is_some_and(|prf| prf.to_digest_type().is_ok()))
-            .context("No PRF transform we support")?;
+            .find(|t| offer.offers_prf(t))
+            .context("No PRF transform we offer")?;
 
         let integrity_transform = if encryption.is_aead() {
             None
         } else {
             Some(
                 of_type(TransformType::IntegrityAlgorithm)
-                    .find(|t| {
-                        t.as_integrity()
-                            .is_some_and(|i| i != IntegrityAlgorithm::None && i.to_digest_type().is_ok())
-                    })
-                    .context("No integrity transform we support")?,
+                    .find(|t| offer.offers_integrity(t))
+                    .context("No integrity transform we offer")?,
             )
         };
 
         let groups = of_type(TransformType::DiffieHellmanGroup)
-            .filter(|t| t.as_dh_group().is_some_and(|g| g.to_group_type().is_ok()))
+            .filter(|t| t.as_dh_group().is_some_and(|g| self.config.dh_groups.contains(&g)))
             .collect::<Vec<_>>();
         let group_transform = groups
             .iter()
             .find(|t| t.as_dh_group() == Some(ke_group))
             .or(groups.first())
             .copied()
-            .context("No D-H group we support")?;
+            .context("No D-H group we offer")?;
 
         let chosen = ChosenIkeProposal {
             proposal_num: proposal.proposal_num,
             proposal: Ikev2SaProposal {
-                initiator_spi: u64::from_be_bytes(spi),
+                initiator_spi,
                 responder_spi: 0,
                 encryption,
-                key_len,
+                key_len: Self::key_len_of(encryption_transform, encryption),
                 prf: prf_transform.as_prf().context("No PRF")?,
                 integrity: integrity_transform
                     .and_then(Transform::as_integrity)
@@ -1807,7 +2105,9 @@ impl Ikev2Service {
         debug!("Peer is rekeying the child SA");
 
         let peer_nonce = Self::nonce_of(request)?;
-        let chosen = match Self::select_esp_proposal(request) {
+        let key_exchange = Self::key_exchange_of(request);
+        let ke_group = key_exchange.map_or(DhGroup::None, |ke| ke.dh_group);
+        let (proposal_num, chosen, group) = match self.select_esp_proposal(request, ke_group) {
             Ok(chosen) => chosen,
             Err(e) => {
                 warn!("Rejecting the child SA rekey: {e:#}");
@@ -1817,6 +2117,18 @@ impl Ikev2Service {
             }
         };
 
+        // as for the IKE SA, the KE payload is for a group the peer guessed
+        if group != DhGroup::None && group != ke_group {
+            debug!("Peer's KE payload is for {ke_group:?}, asking for {group:?}");
+            self.reject(
+                request,
+                NotifyType::InvalidKePayload,
+                Bytes::copy_from_slice(&u16::from(group).to_be_bytes()),
+            )
+            .await?;
+            return Ok(PeerRequest::Other);
+        }
+
         let Some((ts_i, ts_r)) = self.answer_selectors(request) else {
             warn!("Rejecting the child SA rekey: its traffic selectors have nothing in common with ours");
             self.reject(request, NotifyType::TsUnacceptable, Bytes::default())
@@ -1825,7 +2137,20 @@ impl Ikev2Service {
         };
 
         let spi: u32 = random();
-        let nonce = Bytes::copy_from_slice(&random::<[u8; CHILD_SA_NONCE_SIZE]>());
+        let (nonce, our_public_key, shared_secret) = match key_exchange.filter(|_| group != DhGroup::None) {
+            Some(theirs) => {
+                let ours = KeyExchange::new(group)?;
+                (
+                    ours.nonce(),
+                    Some(ours.public_key()?),
+                    ours.shared_secret(&theirs.data)?,
+                )
+            }
+            None => {
+                let nonce = Bytes::copy_from_slice(&random::<[u8; CHILD_SA_NONCE_SIZE]>());
+                (nonce, None, Bytes::new())
+            }
+        };
 
         let proposal = Ikev2EspProposal {
             spi_i: chosen.spi_r,
@@ -1833,20 +2158,24 @@ impl Ikev2Service {
             ..chosen
         };
 
-        let payloads = vec![
+        let mut payloads = vec![
             Payload::SecurityAssociation(SecurityAssociationPayload {
-                proposals: vec![Self::echo_esp_proposal(spi, &proposal)],
+                proposals: vec![Self::echo_esp_proposal(proposal_num, spi, &proposal, group)],
             }),
             Payload::Nonce(BasicPayload::new(nonce.clone())),
+        ];
+        payloads.extend(our_public_key.map(|data| Payload::KeyExchange(KeyExchangePayload { dh_group: group, data })));
+        payloads.extend([
             Payload::TrafficSelectorInitiator(TrafficSelectorPayload { selectors: ts_i }),
             Payload::TrafficSelectorResponder(TrafficSelectorPayload { selectors: ts_r }),
-        ];
+        ]);
 
         self.respond(request, payloads).await?;
 
         let retired = (self.session.esp_out().spi, self.session.esp_in().spi);
 
-        self.session.rekey_child_sa(proposal, &peer_nonce, &nonce, false)?;
+        self.session
+            .rekey_child_sa(proposal, &shared_secret, &peer_nonce, &nonce, false)?;
         self.retired_child_sa = Some(retired);
 
         debug!(
@@ -1952,29 +2281,59 @@ impl Ikev2Service {
             .context("No nonce payload")
     }
 
-    fn select_esp_proposal(request: &Ikev2Message) -> anyhow::Result<Ikev2EspProposal> {
-        let proposals = request
-            .payloads
-            .iter()
-            .find_map(|p| match p {
-                Payload::SecurityAssociation(sa) => Some(&sa.proposals),
-                _ => None,
-            })
-            .context("No SA payload in the CREATE_CHILD_SA request")?;
-
+    /// The number and algorithms of the first ESP proposal we would offer ourselves, and the group for a key
+    /// exchange of its own.
+    fn select_esp_proposal(
+        &self,
+        request: &Ikev2Message,
+        ke_group: DhGroup,
+    ) -> anyhow::Result<(u8, Ikev2EspProposal, DhGroup)> {
         let mut reasons = Vec::new();
 
-        for proposal in proposals {
-            match Self::esp_proposal_from(proposal) {
-                Ok(chosen) => return Ok(chosen),
+        for proposal in Self::proposals_of(request)? {
+            let chosen = self
+                .choose_esp_proposal(proposal)
+                .and_then(|chosen| Ok((chosen, self.choose_pfs_group(proposal, ke_group)?)));
+            match chosen {
+                Ok((chosen, group)) => return Ok((proposal.proposal_num, chosen, group)),
                 Err(e) => reasons.push(format!("proposal {}: {e:#}", proposal.proposal_num)),
             }
         }
 
-        anyhow::bail!("No ESP proposal we can key: {}", reasons.join("; "))
+        anyhow::bail!("No ESP proposal we accept: {}", reasons.join("; "))
     }
 
-    fn echo_esp_proposal(spi: u32, proposal: &Ikev2EspProposal) -> Proposal {
+    /// The group for a child SA the peer proposes: that of its KE payload if we accept it, or another that it
+    /// has to try again with.
+    fn choose_pfs_group(&self, proposal: &Proposal, ke_group: DhGroup) -> anyhow::Result<DhGroup> {
+        let accepted = match self.config.pfs_groups.as_slice() {
+            [] => &self.config.dh_groups,
+            groups => groups,
+        };
+        let proposed = proposal
+            .transforms
+            .iter()
+            .filter_map(Transform::as_dh_group)
+            .collect::<Vec<_>>();
+
+        let mut common = proposed
+            .iter()
+            .copied()
+            .filter(|group| *group != DhGroup::None && accepted.contains(group));
+        let group = common.clone().find(|group| *group == ke_group).or(common.next());
+        if let Some(group) = group {
+            return Ok(group);
+        }
+
+        anyhow::ensure!(
+            proposed.is_empty() || proposed.contains(&DhGroup::None),
+            "No D-H group we accept in {proposed:?}"
+        );
+        anyhow::ensure!(self.config.pfs_is_optional(), "No key exchange for the child SA");
+        Ok(DhGroup::None)
+    }
+
+    fn echo_esp_proposal(proposal_num: u8, spi: u32, proposal: &Ikev2EspProposal, group: DhGroup) -> Proposal {
         let mut transforms = vec![Transform::encryption(
             proposal.encryption,
             (proposal.key_len > 0).then_some(proposal.key_len as u16),
@@ -1984,10 +2343,14 @@ impl Ikev2Service {
             transforms.push(Transform::integrity(proposal.integrity));
         }
 
+        if group != DhGroup::None {
+            transforms.push(Transform::dh_group(group));
+        }
+
         transforms.push(Transform::esn(ExtendedSequenceNumbers::None));
 
         Proposal {
-            proposal_num: 1,
+            proposal_num,
             protocol_id: ProtocolId::Esp,
             spi: Bytes::copy_from_slice(&spi.to_be_bytes()),
             transforms,
@@ -2055,7 +2418,8 @@ impl Ikev2Service {
         Ok((id_r, certificates))
     }
 
-    fn parse_esp_proposal(&self, response: &Ikev2Message, spi_i: u32) -> anyhow::Result<Ikev2EspProposal> {
+    /// The algorithms the responder chose for the child SA, and the group if it chose one.
+    fn parse_esp_proposal(&self, response: &Ikev2Message, spi_i: u32) -> anyhow::Result<(Ikev2EspProposal, DhGroup)> {
         let proposal = response
             .payloads
             .iter()
@@ -2065,59 +2429,67 @@ impl Ikev2Service {
             })
             .context("No SA payload in the response")?;
 
-        let chosen = Self::esp_proposal_from(proposal)?;
-        anyhow::ensure!(
-            self.config.offers_esp(&chosen),
-            "Responder chose {:?} with a {}-octet key and {:?} for the child SA, which we did not offer",
-            chosen.encryption,
-            chosen.key_len,
-            chosen.integrity
-        );
+        let chosen = self.choose_esp_proposal(proposal)?;
+        let group = proposal
+            .find(TransformType::DiffieHellmanGroup)
+            .and_then(Transform::as_dh_group)
+            .unwrap_or(DhGroup::None);
 
-        Ok(Ikev2EspProposal { spi_i, ..chosen })
+        Ok((Ikev2EspProposal { spi_i, ..chosen }, group))
     }
 
-    fn esp_proposal_from(proposal: &Proposal) -> anyhow::Result<Ikev2EspProposal> {
+    /// The first combination of algorithms in a proposal that is also in our offer. Its SPI is the peer's.
+    fn choose_esp_proposal(&self, proposal: &Proposal) -> anyhow::Result<Ikev2EspProposal> {
         anyhow::ensure!(
             proposal.protocol_id == ProtocolId::Esp,
             "{:?} proposal",
             proposal.protocol_id
         );
 
-        let encryption = proposal
-            .find(TransformType::EncryptionAlgorithm)
-            .and_then(Transform::as_encryption)
-            .context("No encryption transform in the child SA")?;
+        let spi = <[u8; 4]>::try_from(proposal.spi.as_ref()).map_err(|_| {
+            anyhow::anyhow!(
+                "Child SA proposal carries a {}-octet SPI, expected 4",
+                proposal.spi.len()
+            )
+        })?;
 
-        let key_len = proposal
-            .find(TransformType::EncryptionAlgorithm)
-            .and_then(Transform::key_len)
-            .unwrap_or(match encryption {
-                EncryptionAlgorithm::DesEde3Cbc => 24,
-                _ => 0,
-            });
-
+        let mut esn = proposal.transforms.iter().filter_map(Transform::as_esn).peekable();
         anyhow::ensure!(
-            proposal.spi.len() == 4,
-            "Child SA proposal carries a {}-octet SPI, expected 4",
-            proposal.spi.len()
+            esn.peek().is_none() || esn.any(|esn| esn == ExtendedSequenceNumbers::None),
+            "Extended sequence numbers, which we did not offer"
         );
 
-        let integrity = proposal
-            .find(TransformType::IntegrityAlgorithm)
-            .and_then(Transform::as_integrity)
-            .unwrap_or(IntegrityAlgorithm::None);
+        let mut integrity = proposal
+            .transforms
+            .iter()
+            .filter_map(Transform::as_integrity)
+            .collect::<Vec<_>>();
+        if integrity.is_empty() {
+            integrity.push(IntegrityAlgorithm::None);
+        }
 
-        encryption.to_cipher_type(key_len)?;
-        integrity.to_authentication()?;
+        for transform in &proposal.transforms {
+            let Some(encryption) = transform.as_encryption() else {
+                continue;
+            };
+            for integrity in &integrity {
+                let candidate = Ikev2EspProposal {
+                    spi_i: 0,
+                    spi_r: u32::from_be_bytes(spi),
+                    encryption,
+                    key_len: Self::key_len_of(transform, encryption),
+                    integrity: *integrity,
+                };
+                if self.config.offers_esp(&candidate) {
+                    return Ok(candidate);
+                }
+            }
+        }
 
-        Ok(Ikev2EspProposal {
-            spi_i: 0,
-            spi_r: u32::from_be_bytes(proposal.spi[..4].try_into()?),
-            encryption,
-            key_len,
-            integrity,
-        })
+        anyhow::bail!(
+            "No child SA algorithms but ones we did not offer: {:?}",
+            proposal.transforms
+        )
     }
 
     /// `INTERNAL_ADDRESS_EXPIRY` from the CFG_REPLY: four octets of seconds.
@@ -2821,7 +3193,7 @@ mod tests {
     /// and an HMAC in the same one could be answered with both.
     #[test]
     fn test_esp_proposals_keep_aead_separate() {
-        let proposals = Ikev2Config::check_point().build_esp_proposals(ESP_SPI_I);
+        let proposals = Ikev2Config::check_point().build_esp_proposals(ESP_SPI_I, None);
 
         assert_eq!(proposals.len(), 2);
 
@@ -2887,7 +3259,8 @@ mod tests {
         let proposal = new_service(|_| vec![])
             .0
             .parse_esp_proposal(&response, ESP_SPI_I)
-            .unwrap();
+            .unwrap()
+            .0;
 
         assert_eq!(proposal.encryption, EncryptionAlgorithm::AesGcm16);
         assert_eq!(proposal.key_len, 32);
@@ -5585,6 +5958,7 @@ mod tests {
         extra: Vec<Payload>,
     ) -> (Ikev2Service, Script, anyhow::Result<Ikev2Step>) {
         let (mut service, script) = standard_service(pre_shared_key_identity()).await;
+        service.config.id_r = Some(responder_id());
         service.config.ts_i = vec![TrafficSelector::any_ipv4()];
         service.config.ts_r = vec![TrafficSelector::any_ipv4()];
 
@@ -5708,6 +6082,7 @@ mod tests {
     /// A password login whose first response carries `request`.
     async fn eap_service(request: Payload) -> (Ikev2Service, Script) {
         let (mut service, script) = standard_service(Identity::None).await;
+        service.config.id_r = Some(responder_id());
         service.config.ts_i = vec![TrafficSelector::any_ipv4()];
         service.config.ts_r = vec![TrafficSelector::any_ipv4()];
         script.push(ike_auth_response(
@@ -5963,5 +6338,576 @@ mod tests {
             };
             assert_eq!(auth.auth_method, auth_method);
         }
+    }
+
+    type Answers = Box<dyn FnMut(&Ikev2Message) -> Vec<(ExchangeType, Flags, u32, Vec<Payload>)> + Send + Sync>;
+
+    /// Makes up the answers as the requests come, on the SA they came on.
+    struct ReactiveTransport {
+        script: Script,
+        answers: Answers,
+    }
+
+    #[async_trait]
+    impl IsakmpTransport<Ikev2Message> for ReactiveTransport {
+        async fn send(&mut self, message: &Ikev2Message) -> anyhow::Result<()> {
+            self.script.requests.lock().unwrap().push(message.clone());
+            if !message.is_response() {
+                for (exchange_type, flags, message_id, payloads) in (self.answers)(message) {
+                    self.script.push(Ikev2Message {
+                        exchange_type,
+                        flags,
+                        message_id,
+                        payloads,
+                        ..message.clone()
+                    });
+                }
+            }
+            Ok(())
+        }
+
+        async fn receive(&mut self, timeout: Duration) -> anyhow::Result<Ikev2Message> {
+            ScriptedTransport(self.script.clone()).receive(timeout).await
+        }
+
+        fn disconnect(&mut self) {}
+    }
+
+    /// An established SA with the standard profile, whose peer answers a request with the payloads of `answer`.
+    async fn reactive_service(
+        mut answer: impl FnMut(&Ikev2Message) -> Vec<Payload> + Send + Sync + 'static,
+    ) -> (Ikev2Service, Script) {
+        let (mut service, script) = service_with_child_sa().await;
+        service.config = Ikev2Config::default();
+        service.transport = Box::new(ReactiveTransport {
+            script: script.clone(),
+            answers: Box::new(move |request| {
+                vec![(
+                    request.exchange_type,
+                    Flags::RESPONSE,
+                    request.message_id,
+                    answer(request),
+                )]
+            }),
+        });
+        (service, script)
+    }
+
+    fn sa_with(protocol_id: ProtocolId, spi: &[u8], transforms: Vec<Transform>) -> Payload {
+        Payload::SecurityAssociation(SecurityAssociationPayload {
+            proposals: vec![Proposal {
+                proposal_num: 1,
+                protocol_id,
+                spi: Bytes::copy_from_slice(spi),
+                transforms,
+            }],
+        })
+    }
+
+    const PEER_NONCE: Bytes = Bytes::from_static(&[0x77; 32]);
+    const PEER_ESP_SPI: [u8; 4] = [1, 2, 3, 4];
+
+    /// AES-CBC-256 with HMAC-SHA2-256-128 for a child SA, with the given groups.
+    fn child_sa_with(groups: &[DhGroup]) -> Vec<Payload> {
+        let mut transforms = vec![
+            Transform::encryption(EncryptionAlgorithm::AesCbc, Some(32)),
+            Transform::integrity(IntegrityAlgorithm::HmacSha256_128),
+        ];
+        transforms.extend(groups.iter().copied().map(Transform::dh_group));
+        let mut payloads = vec![
+            sa_with(ProtocolId::Esp, &PEER_ESP_SPI, transforms),
+            Payload::Nonce(BasicPayload::new(PEER_NONCE)),
+        ];
+        payloads.extend(selectors());
+        payloads
+    }
+
+    fn peer_crypto(group: DhGroup) -> Crypto {
+        Crypto::with_parameters(
+            DigestType::Sha256,
+            CipherType::Aes256Cbc,
+            group.to_group_type().unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn key_exchange(group: DhGroup, crypto: &Crypto) -> Payload {
+        Payload::KeyExchange(KeyExchangePayload {
+            dh_group: group,
+            data: crypto.public_key().unwrap(),
+        })
+    }
+
+    fn invalid_ke_payload(group: DhGroup) -> Payload {
+        Payload::Notify(NotifyPayload::new(
+            NotifyType::InvalidKePayload,
+            Bytes::copy_from_slice(&u16::from(group).to_be_bytes()),
+        ))
+    }
+
+    fn nonce_in(message: &Ikev2Message) -> Bytes {
+        Ikev2Service::nonce_of(message).unwrap()
+    }
+
+    /// The encryption keys of RFC 7296 §2.17 for a child SA, the exchange's initiator's first.
+    fn child_keys(session: &Ikev2Session, seed: &[&[u8]]) -> (Bytes, Bytes) {
+        let keymat = session
+            .crypto()
+            .prf_plus(&session.session_keys().sk_d, &seed.concat(), 128)
+            .unwrap();
+        (keymat.slice(0..32), keymat.slice(64..96))
+    }
+
+    #[tokio::test]
+    async fn test_child_sa_rekey_with_a_key_exchange() {
+        let secret = Arc::new(Mutex::new(Bytes::new()));
+        let peer_secret = secret.clone();
+        // the first guess is refused for another group
+        let (mut service, script) = reactive_service(move |request| match Ikev2Service::key_exchange_of(request) {
+            None => vec![],
+            Some(ke) if ke.dh_group != DhGroup::Ecp384 => vec![invalid_ke_payload(DhGroup::Ecp384)],
+            Some(ke) => {
+                let crypto = peer_crypto(DhGroup::Ecp384);
+                *peer_secret.lock().unwrap() = crypto.shared_secret(&ke.data).unwrap();
+                let mut payloads = child_sa_with(&[DhGroup::Ecp384]);
+                payloads.push(key_exchange(DhGroup::Ecp384, &crypto));
+                payloads
+            }
+        })
+        .await;
+
+        let sent = script.requests().len();
+        service.rekey_child_sa().await.unwrap();
+
+        let requests = script.requests()[sent..].to_vec();
+        assert_eq!(requests.len(), 3, "two tries and the Delete");
+        assert_eq!(requests[1].message_id, requests[0].message_id + 1);
+
+        let Some(Payload::SecurityAssociation(sa)) = sent_payload(&requests[1], PayloadType::SecurityAssociation)
+        else {
+            panic!("no SA")
+        };
+        for proposal in &sa.proposals {
+            let groups = proposal.transforms.iter().filter_map(Transform::as_dh_group);
+            assert_eq!(
+                groups.collect::<Vec<_>>(),
+                [
+                    DhGroup::Ecp384,
+                    DhGroup::Curve25519,
+                    DhGroup::Ecp521,
+                    DhGroup::Ecp256,
+                    DhGroup::Modp2048,
+                    DhGroup::None
+                ]
+            );
+        }
+
+        let secret = secret.lock().unwrap().clone();
+        let (ours, theirs) = child_keys(&service.session, &[&secret, &nonce_in(&requests[1]), &PEER_NONCE]);
+        assert_eq!(service.session.esp_out().sk_e, ours);
+        assert_eq!(service.session.esp_in().sk_e, theirs);
+        assert_eq!(service.session.esp_out().spi, u32::from_be_bytes(PEER_ESP_SPI));
+    }
+
+    #[tokio::test]
+    async fn test_child_sa_key_exchange_the_peer_leaves_out() {
+        // NONE stands for the same as no group at all
+        for answer in [&[][..], &[DhGroup::None]] {
+            let (mut service, script) = reactive_service(move |_| child_sa_with(answer)).await;
+            service.create_child_sa().await.unwrap();
+
+            let nonce = nonce_in(script.requests().last().unwrap());
+            let (ours, _) = child_keys(&service.session, &[&nonce, &PEER_NONCE]);
+            assert_eq!(service.session.esp_out().sk_e, ours);
+
+            // unless we insist
+            let before = service.session.esp_in();
+            service.config.pfs_groups = vec![DhGroup::Curve25519];
+            let err = service.create_child_sa().await.unwrap_err().to_string();
+            assert!(err.contains("left out the key exchange"), "{err}");
+            assert_eq!(service.session.esp_in(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_child_sa_refuses_a_wrong_key_exchange() {
+        let guess = DhGroup::Curve25519;
+        let cases: [fn(DhGroup) -> Vec<Payload>; 5] = [
+            // a group without a KE payload, and with one for another
+            |guess| child_sa_with(&[guess]),
+            |guess| {
+                let mut payloads = child_sa_with(&[guess]);
+                payloads.push(key_exchange(DhGroup::Ecp256, &peer_crypto(DhGroup::Ecp256)));
+                payloads
+            },
+            // a group ours was not for
+            |_| {
+                let mut payloads = child_sa_with(&[DhGroup::Ecp256]);
+                payloads.push(key_exchange(DhGroup::Ecp256, &peer_crypto(DhGroup::Ecp256)));
+                payloads
+            },
+            // sent back for the same group, and for one not offered
+            |guess| vec![invalid_ke_payload(guess)],
+            |_| vec![invalid_ke_payload(DhGroup::Modp1024)],
+        ];
+        for (index, case) in cases.into_iter().enumerate() {
+            let (mut service, script) = reactive_service(move |_| case(guess)).await;
+            let (before, sent) = (service.session.esp_in(), script.requests().len());
+            assert!(service.create_child_sa().await.is_err(), "case {index}");
+            assert_eq!(service.session.esp_in(), before);
+            assert_eq!(script.requests().len(), sent + 1, "case {index}");
+        }
+    }
+
+    fn peer_child_request(service: &Ikev2Service, payloads: Vec<Payload>) -> Ikev2Message {
+        let session = &service.session;
+        let (initiator_spi, responder_spi) = (session.initiator_spi(), session.responder_spi());
+        peer_request(initiator_spi, responder_spi, ExchangeType::CreateChildSa, 0, payloads)
+    }
+
+    #[tokio::test]
+    async fn test_peer_child_sa_rekey_with_a_key_exchange() {
+        // with the Check Point profile too, though it asks for none itself
+        for config in [Ikev2Config::default(), Ikev2Config::check_point()] {
+            let (mut service, script) = service_with_child_sa().await;
+            service.config = config;
+
+            // for a group we do not have, then for the one we ask for
+            let crypto = peer_crypto(DhGroup::Ecp256);
+            let mut payloads = child_sa_with(&[DhGroup::Modp4096, DhGroup::Ecp256]);
+            payloads.push(Payload::KeyExchange(KeyExchangePayload {
+                dh_group: DhGroup::Modp4096,
+                data: Bytes::from_static(&[1; 512]),
+            }));
+            let request = peer_child_request(&service, payloads.clone());
+            assert_eq!(service.handle_request(&request).await.unwrap(), PeerRequest::Other);
+            let response = script.requests().last().unwrap().clone();
+            assert_eq!(Ikev2Service::wanted_group(&response), Some(DhGroup::Ecp256));
+
+            *payloads.last_mut().unwrap() = key_exchange(DhGroup::Ecp256, &crypto);
+            let request = peer_child_request(&service, payloads);
+            assert_eq!(
+                service.handle_request(&request).await.unwrap(),
+                PeerRequest::ChildSaRekeyed
+            );
+
+            let response = script.requests().last().unwrap().clone();
+            let Some(Payload::SecurityAssociation(sa)) = sent_payload(&response, PayloadType::SecurityAssociation)
+            else {
+                panic!("no SA")
+            };
+            let group = sa.proposals[0].find(TransformType::DiffieHellmanGroup);
+            assert_eq!(group.and_then(Transform::as_dh_group), Some(DhGroup::Ecp256));
+
+            let ke = Ikev2Service::key_exchange_of(&response).unwrap();
+            let secret = crypto.shared_secret(&ke.data).unwrap();
+            let (theirs, ours) = child_keys(&service.session, &[&secret, &PEER_NONCE, &nonce_in(&response)]);
+            assert_eq!(service.session.esp_in().sk_e, theirs);
+            assert_eq!(service.session.esp_out().sk_e, ours);
+        }
+    }
+
+    /// The algorithms are the ones of the configuration, whichever side starts.
+    #[tokio::test]
+    async fn test_peer_child_sa_rekey_is_held_to_the_configuration() {
+        let esp = |transforms| {
+            let mut payloads = child_sa_with(&[]);
+            payloads[0] = sa_with(ProtocolId::Esp, &PEER_ESP_SPI, transforms);
+            payloads
+        };
+        let sha256 = Transform::integrity(IntegrityAlgorithm::HmacSha256_128);
+        let aes = Transform::encryption(EncryptionAlgorithm::AesCbc, Some(32));
+
+        for refused in [
+            // what the crate can key, and the profile leaves out
+            esp(vec![
+                Transform::encryption(EncryptionAlgorithm::DesEde3Cbc, None),
+                sha256.clone(),
+            ]),
+            esp(vec![aes.clone(), Transform::integrity(IntegrityAlgorithm::HmacMd5_96)]),
+            esp(vec![
+                aes.clone(),
+                sha256.clone(),
+                Transform::esn(ExtendedSequenceNumbers::Enabled),
+            ]),
+            child_sa_with(&[DhGroup::Modp1024]),
+        ] {
+            let (mut service, script) = service_with_child_sa().await;
+            service.config = Ikev2Config::default();
+            let before = service.session.esp_in();
+            let request = peer_child_request(&service, refused);
+            assert_eq!(service.handle_request(&request).await.unwrap(), PeerRequest::Other);
+            assert_eq!(service.session.esp_in(), before);
+            let response = script.requests().last().unwrap().clone();
+            assert!(response.find_notify(NotifyType::NoProposalChosen).is_some());
+        }
+
+        // PFS that we insist on
+        let (mut service, script) = service_with_child_sa().await;
+        service.config = Ikev2Config {
+            pfs_groups: vec![DhGroup::Curve25519],
+            ..Ikev2Config::default()
+        };
+        let request = peer_child_request(&service, child_sa_with(&[]));
+        assert_eq!(service.handle_request(&request).await.unwrap(), PeerRequest::Other);
+        let response = script.requests().last().unwrap().clone();
+        assert!(response.find_notify(NotifyType::NoProposalChosen).is_some());
+
+        // the acceptable one of two proposals, and of the transforms in it, under its own number
+        service.config = Ikev2Config::default();
+        let mut payloads = child_sa_with(&[]);
+        let proposal = |proposal_num, transforms| Proposal {
+            proposal_num,
+            protocol_id: ProtocolId::Esp,
+            spi: Bytes::from_static(&PEER_ESP_SPI),
+            transforms,
+        };
+        let triple_des = Transform::encryption(EncryptionAlgorithm::DesEde3Cbc, None);
+        payloads[0] = Payload::SecurityAssociation(SecurityAssociationPayload {
+            proposals: vec![
+                proposal(1, vec![triple_des.clone(), sha256.clone()]),
+                proposal(2, vec![triple_des, aes.clone(), sha256.clone()]),
+            ],
+        });
+        let request = peer_child_request(&service, payloads);
+        assert_eq!(
+            service.handle_request(&request).await.unwrap(),
+            PeerRequest::ChildSaRekeyed
+        );
+        let response = script.requests().last().unwrap().clone();
+        let Some(Payload::SecurityAssociation(sa)) = sent_payload(&response, PayloadType::SecurityAssociation) else {
+            panic!("no SA")
+        };
+        assert_eq!(sa.proposals[0].proposal_num, 2);
+        assert_eq!(sa.proposals[0].transforms[..2], [aes, sha256]);
+    }
+
+    fn ike_sa_with(spi: u64, integrity: IntegrityAlgorithm, group: DhGroup) -> Payload {
+        sa_with(
+            ProtocolId::Ike,
+            &spi.to_be_bytes(),
+            vec![
+                Transform::encryption(EncryptionAlgorithm::AesCbc, Some(32)),
+                Transform::prf(PseudoRandomFunction::HmacSha256),
+                Transform::integrity(integrity),
+                Transform::dh_group(group),
+            ],
+        )
+    }
+
+    #[tokio::test]
+    async fn test_peer_ike_sa_rekey_is_held_to_the_configuration() {
+        let ecp256 = DhGroup::Ecp256;
+        for sa in [
+            ike_sa_with(5, IntegrityAlgorithm::HmacMd5_96, ecp256),
+            ike_sa_with(5, IntegrityAlgorithm::HmacSha256_128, DhGroup::Modp1024),
+        ] {
+            let (mut service, script) = service_with_child_sa().await;
+            service.config = Ikev2Config::default();
+            let spi = service.session.initiator_spi();
+            let payloads = vec![
+                sa,
+                Payload::Nonce(BasicPayload::new(PEER_NONCE)),
+                key_exchange(ecp256, &peer_crypto(ecp256)),
+            ];
+            let request = peer_child_request(&service, payloads);
+            assert_eq!(service.handle_request(&request).await.unwrap(), PeerRequest::Other);
+            assert_eq!(service.session.initiator_spi(), spi);
+            let response = script.requests().last().unwrap().clone();
+            assert!(response.find_notify(NotifyType::NoProposalChosen).is_some());
+        }
+    }
+
+    const PEER_IKE_SPI: u64 = 0x1122_3344_5566_7788;
+
+    #[tokio::test]
+    async fn test_our_ike_sa_rekey_keys_a_new_sa_and_deletes_the_old_one() {
+        let secret = Arc::new(Mutex::new(Bytes::new()));
+        let peer_secret = secret.clone();
+        let (mut service, script) = reactive_service(move |request| match Ikev2Service::key_exchange_of(request) {
+            None => vec![],
+            Some(ke) if ke.dh_group != DhGroup::Curve25519 => vec![invalid_ke_payload(DhGroup::Curve25519)],
+            Some(ke) => {
+                let crypto = peer_crypto(ke.dh_group);
+                *peer_secret.lock().unwrap() = crypto.shared_secret(&ke.data).unwrap();
+                vec![
+                    ike_sa_with(PEER_IKE_SPI, IntegrityAlgorithm::HmacSha256_128, ke.dh_group),
+                    Payload::Nonce(BasicPayload::new(PEER_NONCE)),
+                    key_exchange(ke.dh_group, &crypto),
+                ]
+            }
+        })
+        .await;
+        service.config.dh_groups = vec![DhGroup::Ecp256, DhGroup::Curve25519];
+
+        let (old_crypto, old_keys) = (service.session.crypto(), service.session.session_keys());
+        let old_sa = (service.session.initiator_spi(), service.session.responder_spi());
+        let (esp_in, message_id, sent) = (service.session.esp_in(), service.message_id(), script.requests().len());
+
+        service.rekey_ike_sa().await.unwrap();
+
+        let requests = script.requests()[sent..].to_vec();
+        assert_eq!(requests.len(), 3, "two tries and the Delete");
+        for (index, request) in requests.iter().enumerate() {
+            assert_eq!((request.initiator_spi, request.responder_spi), old_sa);
+            assert_eq!(request.message_id, message_id + index as u32);
+            assert_eq!(request.flags, Flags::INITIATOR);
+        }
+        assert!(matches!(
+            requests[2].payloads.as_slice(),
+            [Payload::Delete(delete)] if delete.protocol_id == ProtocolId::Ike
+        ));
+
+        let Some(Payload::SecurityAssociation(sa)) = sent_payload(&requests[1], PayloadType::SecurityAssociation)
+        else {
+            panic!("no SA")
+        };
+        let our_spi = u64::from_be_bytes(sa.proposals[0].spi.as_ref().try_into().unwrap());
+        assert_eq!(service.session.initiator_spi(), our_spi);
+        assert_eq!(service.session.responder_spi(), PEER_IKE_SPI);
+        assert!(!service.session.is_previous_sa(old_sa.0, old_sa.1));
+        assert_eq!(service.message_id(), 0);
+        assert_eq!(service.session.esp_in(), esp_in, "the child SA moves over");
+
+        // RFC 7296 §2.18
+        let nonces = [nonce_in(&requests[1]), PEER_NONCE].concat();
+        let skeyseed = old_crypto
+            .prf(&old_keys.sk_d, [secret.lock().unwrap().as_ref(), nonces.as_slice()])
+            .unwrap();
+        let seed = [nonces.as_slice(), &our_spi.to_be_bytes(), &PEER_IKE_SPI.to_be_bytes()].concat();
+        let keymat = peer_crypto(DhGroup::Ecp256).prf_plus(&skeyseed, &seed, 32 * 7).unwrap();
+        let keys = service.session.session_keys();
+        assert_eq!(keys.sk_d, keymat.slice(0..32));
+        assert_eq!(keys.sk_ei, keymat.slice(96..128));
+        assert_eq!(keys.sk_er, keymat.slice(128..160));
+
+        // we are the initiator of the new SA as well
+        service.check_liveness().await.unwrap();
+        let probe = script.requests().last().unwrap().clone();
+        assert_eq!((probe.initiator_spi, probe.responder_spi), (our_spi, PEER_IKE_SPI));
+        assert_eq!((probe.message_id, probe.flags), (0, Flags::INITIATOR));
+        assert_eq!(probe.exchange_type, ExchangeType::Informational);
+        assert!(probe.payloads.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_failed_ike_sa_rekey_keeps_the_sa() {
+        let ecp256 = DhGroup::Ecp256;
+        let refused = || {
+            vec![Payload::Notify(NotifyPayload::new(
+                NotifyType::TemporaryFailure,
+                Bytes::new(),
+            ))]
+        };
+        let not_offered = move || {
+            vec![
+                ike_sa_with(PEER_IKE_SPI, IntegrityAlgorithm::HmacMd5_96, ecp256),
+                Payload::Nonce(BasicPayload::new(PEER_NONCE)),
+                key_exchange(ecp256, &peer_crypto(ecp256)),
+            ]
+        };
+        let answers: [Box<dyn Fn() -> Vec<Payload> + Send + Sync>; 2] = [Box::new(refused), Box::new(not_offered)];
+        for answer in answers {
+            let (mut service, script) = reactive_service(move |_| answer()).await;
+            service.config.dh_groups = vec![ecp256];
+            let (spi, message_id) = (service.session.initiator_spi(), service.message_id());
+            // with MD5 the choice leaves an SA without integrity, which cannot be keyed
+            assert!(service.rekey_ike_sa().await.is_err());
+            assert_eq!(service.session.initiator_spi(), spi);
+            assert_eq!(service.message_id(), message_id + 1);
+            assert_eq!(
+                script.requests().last().unwrap().exchange_type,
+                ExchangeType::CreateChildSa
+            );
+        }
+    }
+
+    /// A peer's request has a Message ID of its own count, which can be the one we wait for.
+    #[tokio::test]
+    async fn test_a_crossing_request_is_not_taken_for_the_response() {
+        for config in [Ikev2Config::default(), Ikev2Config::check_point()] {
+            let told_to_wait = config.check_point.is_none();
+            let (mut service, script) = service_with_child_sa().await;
+            service.config = config;
+            service.transport = Box::new(ReactiveTransport {
+                script: script.clone(),
+                answers: Box::new(|request| {
+                    vec![
+                        (
+                            ExchangeType::CreateChildSa,
+                            Flags::empty(),
+                            request.message_id,
+                            child_sa_with(&[]),
+                        ),
+                        (
+                            request.exchange_type,
+                            Flags::RESPONSE,
+                            request.message_id,
+                            child_sa_with(&[]),
+                        ),
+                    ]
+                }),
+            });
+
+            let sent = script.requests().len();
+            service.create_child_sa().await.unwrap();
+            let messages = script.requests()[sent..].to_vec();
+            assert_eq!(messages.len(), if told_to_wait { 2 } else { 1 });
+            if told_to_wait {
+                assert!(messages[1].is_response());
+                assert!(messages[1].find_notify(NotifyType::TemporaryFailure).is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_liveness_check_of_a_dead_peer() {
+        let (mut service, script, _) = lossy_service_with_child_sa(usize::MAX).await;
+        let _ = script;
+        tokio::time::pause();
+        let err = service.check_liveness().await.unwrap_err();
+        assert!(format!("{err:#}").contains("does not answer"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn test_responder_identity_is_checked() {
+        let issuers = IkeCertificateValidation::TrustedIssuers(Vec::new());
+        let certificates = [GATEWAY_CERTIFICATE.1.clone()];
+        let subject = X509::from_der(&certificates[0])
+            .unwrap()
+            .subject_name()
+            .to_der()
+            .unwrap();
+        let subject = IdentificationPayload::dn(subject);
+        let stranger = IdentificationPayload::fqdn("client.example.com");
+
+        let (mut service, _) = standard_service(Identity::None).await;
+        let check = |service: &Ikev2Service, id: &IdentificationPayload, validation: &IkeCertificateValidation| {
+            service.check_responder_identity(id, &certificates, validation).is_ok()
+        };
+
+        // an expected identity is held to whatever the validation is, and needs no certificate to have it
+        for validation in [&issuers, &IkeCertificateValidation::None] {
+            assert!(check(
+                &service,
+                &IdentificationPayload::fqdn("GW.example.com"),
+                validation
+            ));
+            assert!(!check(&service, &stranger, validation));
+            assert!(!check(&service, &subject, validation));
+        }
+
+        service.config.id_r = None;
+        assert!(check(&service, &subject, &issuers));
+        assert!(!check(&service, &stranger, &issuers));
+        assert!(check(&service, &stranger, &IkeCertificateValidation::None));
+        assert!(check(
+            &service,
+            &stranger,
+            &IkeCertificateValidation::Fingerprints(Vec::new())
+        ));
+
+        service.config = Ikev2Config::check_point();
+        assert!(check(&service, &stranger, &issuers));
     }
 }

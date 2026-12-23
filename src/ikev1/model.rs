@@ -440,7 +440,7 @@ pub struct EspProposal {
     pub peer_initiated: bool,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Default)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct IdentityRequest {
     pub auth_blob: String,
     pub certificate_validation: IkeCertificateValidation,

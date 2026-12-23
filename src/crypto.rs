@@ -425,6 +425,8 @@ pub enum GroupType {
     EcP256,
     EcP384,
     EcP521,
+    /// RFC 8031
+    X25519,
 }
 
 impl GroupType {
@@ -437,6 +439,7 @@ impl GroupType {
             GroupType::EcP256 => 19,
             GroupType::EcP384 => 20,
             GroupType::EcP521 => 21,
+            GroupType::X25519 => 31,
         }
     }
 
@@ -447,6 +450,7 @@ impl GroupType {
             19 => Ok(GroupType::EcP256),
             20 => Ok(GroupType::EcP384),
             21 => Ok(GroupType::EcP521),
+            31 => Ok(GroupType::X25519),
             other => Err(anyhow!("Unsupported Diffie-Hellman group: {}", other)),
         }
     }
@@ -456,11 +460,12 @@ impl GroupType {
     }
 
     /// Size of the KE payload data: the modulus length for MODP groups, or the
-    /// concatenated x || y coordinates for ECP groups (RFC 5903 §7).
+    /// concatenated x || y coordinates for ECP groups (RFC 5903 §7). X25519 has the one coordinate.
     pub fn public_key_len(&self) -> usize {
         match self {
             GroupType::Oakley2 => 128,
             GroupType::Oakley14 => 256,
+            GroupType::X25519 => 32,
             _ => 2 * self.field_len(),
         }
     }
@@ -471,6 +476,7 @@ impl GroupType {
         match self {
             GroupType::Oakley2 => 128,
             GroupType::Oakley14 => 256,
+            GroupType::X25519 => 32,
             _ => self.field_len(),
         }
     }
@@ -503,6 +509,7 @@ impl GroupType {
 enum KeyExchange {
     Modp(Dh<Private>),
     Ecp(PKey<Private>),
+    X25519(PKey<Private>),
 }
 
 impl KeyExchange {
@@ -510,6 +517,8 @@ impl KeyExchange {
         if group.is_ecp() {
             let ec_group = group.ec_group()?;
             Ok(KeyExchange::Ecp(PKey::from_ec_key(EcKey::generate(&ec_group)?)?))
+        } else if group == GroupType::X25519 {
+            Ok(KeyExchange::X25519(PKey::generate_x25519()?))
         } else {
             let p = BigNum::from_slice(match group {
                 GroupType::Oakley2 => G2_P,
@@ -608,6 +617,7 @@ impl Crypto {
                     point.get(1..).context("Malformed EC public key")?,
                 ))
             }
+            KeyExchange::X25519(pkey) => Ok(pkey.raw_public_key()?.into()),
         }
     }
 
@@ -654,6 +664,13 @@ impl Crypto {
                 deriver.set_peer(&peer)?;
 
                 // ECDH yields the x coordinate, already padded to the field size
+                Ok(deriver.derive_to_vec()?.into())
+            }
+            KeyExchange::X25519(pkey) => {
+                let peer = PKey::public_key_from_raw_bytes(public_key, Id::X25519)?;
+                let mut deriver = Deriver::new(pkey)?;
+                deriver.set_peer(&peer)?;
+                // RFC 7748 §6.1: OpenSSL refuses the all-zero secret of a small-order point
                 Ok(deriver.derive_to_vec()?.into())
             }
         }
@@ -1185,6 +1202,7 @@ mod tests {
             GroupType::EcP256,
             GroupType::EcP384,
             GroupType::EcP521,
+            GroupType::X25519,
         ] {
             assert_eq!(GroupType::from_group_id(group.group_id()).unwrap(), group);
         }
@@ -1202,6 +1220,7 @@ mod tests {
             GroupType::EcP256,
             GroupType::EcP384,
             GroupType::EcP521,
+            GroupType::X25519,
         ] {
             let initiator = Crypto::with_parameters(DigestType::Sha256, CipherType::Aes256Cbc, group).unwrap();
             let responder = Crypto::with_parameters(DigestType::Sha256, CipherType::Aes256Cbc, group).unwrap();
@@ -1246,6 +1265,18 @@ mod tests {
         assert!(crypto.shared_secret(&[0u8; 65]).is_err());
         assert!(crypto.shared_secret(&[0u8; 64]).is_err());
         assert!(crypto.shared_secret(&[0xaa; 64]).is_err());
+    }
+
+    #[test]
+    fn test_x25519_rejects_invalid_peer_keys() {
+        let crypto = Crypto::with_parameters(DigestType::Sha256, CipherType::Aes256Cbc, GroupType::X25519).unwrap();
+        assert!(crypto.shared_secret(&[9; 31]).is_err());
+        assert!(crypto.shared_secret(&[9; 33]).is_err());
+        // points of small order
+        assert!(crypto.shared_secret(&[0; 32]).is_err());
+        let mut one = [0; 32];
+        one[0] = 1;
+        assert!(crypto.shared_secret(&one).is_err());
     }
 
     /// The DigestInfo prefixes of RFC 8017 §9.2, pinned against the hash of an
