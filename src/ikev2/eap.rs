@@ -1,23 +1,31 @@
 //! EAP framing carried inside IKE_AUTH (RFC 3748 §4).
 
-use anyhow::Context;
 use byteorder::{BigEndian, ReadBytesExt};
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::ikev2::model::{EapCode, EapType};
+use crate::{
+    error::{Context, Result},
+    ikev2::model::{EapCode, EapType},
+};
 
 // Code, identifier and length; Success and Failure are exactly this long.
 const EAP_HEADER_LEN: usize = 4;
 
+/// An EAP packet.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct EapMessage {
+    /// Whether this is a request, a response or the outcome.
     pub code: EapCode,
+    /// Matches a response to its request.
     pub identifier: u8,
+    /// The method. An outcome has none.
     pub eap_type: Option<EapType>,
+    /// The data of the method.
     pub data: Bytes,
 }
 
 impl EapMessage {
+    /// The response to a request, by the same method.
     pub fn response(request: &EapMessage, data: Bytes) -> Self {
         Self {
             code: EapCode::Response,
@@ -27,10 +35,12 @@ impl EapMessage {
         }
     }
 
+    /// Whether this is the outcome, after which the conversation is over.
     pub fn is_final(&self) -> bool {
         matches!(self.code, EapCode::Success | EapCode::Failure)
     }
 
+    /// Encodes the packet.
     pub fn to_bytes(&self) -> Bytes {
         let mut buf = BytesMut::with_capacity(self.len());
         buf.put_u8(self.code.into());
@@ -43,6 +53,7 @@ impl EapMessage {
         buf.freeze()
     }
 
+    /// Length of the encoded packet.
     pub fn len(&self) -> usize {
         match self.eap_type {
             Some(_) => EAP_HEADER_LEN + 1 + self.data.len(),
@@ -50,18 +61,20 @@ impl EapMessage {
         }
     }
 
+    /// Always `false`: a packet has a header.
     pub fn is_empty(&self) -> bool {
         false
     }
 
-    pub fn parse(data: &[u8]) -> anyhow::Result<Self> {
+    /// Decodes a packet.
+    pub fn parse(data: &[u8]) -> Result<Self> {
         let mut reader = std::io::Cursor::new(data);
 
         let code: EapCode = reader.read_u8()?.into();
         let identifier = reader.read_u8()?;
         let length = reader.read_u16::<BigEndian>()? as usize;
 
-        anyhow::ensure!(
+        ensure!(
             (EAP_HEADER_LEN..=data.len()).contains(&length),
             "EAP message claims {length} bytes, got {}",
             data.len()
@@ -71,15 +84,12 @@ impl EapMessage {
         let (eap_type, body) = match code {
             EapCode::Success | EapCode::Failure => (None, Bytes::new()),
             _ => {
-                let eap_type = reader
-                    .read_u8()
-                    .ok()
+                // within the length, which may stop short of the data
+                let (eap_type, body) = data[EAP_HEADER_LEN..length]
+                    .split_first()
                     .context("EAP request or response without a method type")?;
 
-                (
-                    Some(EapType::from(eap_type)),
-                    Bytes::copy_from_slice(&data[EAP_HEADER_LEN + 1..length]),
-                )
+                (Some(EapType::from(*eap_type)), Bytes::copy_from_slice(body))
             }
         };
 
@@ -103,6 +113,13 @@ mod tests {
             eap_type: Some(EapType::GenericTokenCard),
             data: Bytes::from_static(data),
         }
+    }
+
+    /// Found by fuzzing: the octet behind the packet is not its method type.
+    #[test]
+    fn test_a_request_that_ends_before_its_method_type() {
+        assert!(EapMessage::parse(&[1, 80, 0, 4, 6]).is_err());
+        assert!(EapMessage::parse(&[1, 80, 0, 4]).is_err());
     }
 
     #[test]

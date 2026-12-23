@@ -1,6 +1,5 @@
 //! EAP-MSCHAPv2 (draft-kamath-pppext-eap-mschapv2-02), over MS-CHAP-V2 (RFC 2759), with the MSK of RFC 3079.
 
-use anyhow::Context;
 use bytes::{BufMut, Bytes, BytesMut};
 use openssl::{
     sha::Sha1,
@@ -8,7 +7,11 @@ use openssl::{
 };
 use secrecy::SecretSlice;
 
-use crate::{crypto::mac_eq, ikev2::md4::md4};
+use crate::{
+    crypto::mac_eq,
+    error::{Context, Result},
+    ikev2::md4::md4,
+};
 
 const OP_CHALLENGE: u8 = 1;
 const OP_RESPONSE: u8 = 2;
@@ -42,9 +45,9 @@ pub(crate) enum Request {
 }
 
 impl Request {
-    pub fn parse(data: &[u8]) -> anyhow::Result<Self> {
+    pub fn parse(data: &[u8]) -> Result<Self> {
         let [op, id, len_hi, len_lo, body @ ..] = data else {
-            anyhow::bail!("Truncated EAP-MSCHAPv2 request");
+            bail!("Truncated EAP-MSCHAPv2 request");
         };
         let len = usize::from(u16::from_be_bytes([*len_hi, *len_lo]));
         let body = len
@@ -55,7 +58,7 @@ impl Request {
         match *op {
             OP_CHALLENGE => {
                 let (size, rest) = body.split_first().context("Truncated EAP-MSCHAPv2 challenge")?;
-                anyhow::ensure!(
+                ensure!(
                     usize::from(*size) == CHALLENGE_LEN,
                     "EAP-MSCHAPv2 challenge of {size} octets"
                 );
@@ -71,7 +74,7 @@ impl Request {
             OP_FAILURE => Ok(Self::Failure {
                 message: Bytes::copy_from_slice(body),
             }),
-            other => anyhow::bail!("Unexpected EAP-MSCHAPv2 request {other}"),
+            other => bail!("Unexpected EAP-MSCHAPv2 request {other}"),
         }
     }
 }
@@ -108,15 +111,16 @@ pub(crate) struct Answered {
 
 impl Answered {
     /// Checks the server's proof that it knows the password as well, and hands out the MSK.
-    pub fn verify(self, message: &[u8]) -> anyhow::Result<SecretSlice<u8>> {
+    pub fn verify(self, message: &[u8]) -> Result<SecretSlice<u8>> {
         let received = message
             .strip_prefix(b"S=")
             .and_then(|message| message.get(..40))
             .and_then(|response| hex::decode(response).ok())
             .context("Malformed EAP-MSCHAPv2 success message")?;
 
-        anyhow::ensure!(
+        ensure!(
             mac_eq(&self.authenticator_response, &received),
+            Authentication,
             "The EAP server did not prove that it knows the password"
         );
         Ok(self.msk)
@@ -129,7 +133,7 @@ pub(crate) fn respond(
     challenge: &[u8; CHALLENGE_LEN],
     username: &str,
     password: &[u8],
-) -> anyhow::Result<(Bytes, Answered)> {
+) -> Result<(Bytes, Answered)> {
     respond_with(id, challenge, &rand::random(), username, password)
 }
 
@@ -139,8 +143,8 @@ fn respond_with(
     peer_challenge: &[u8; CHALLENGE_LEN],
     username: &str,
     password: &[u8],
-) -> anyhow::Result<(Bytes, Answered)> {
-    let password = std::str::from_utf8(password).context("The password is not UTF-8")?;
+) -> Result<(Bytes, Answered)> {
+    let password = std::str::from_utf8(password).map_err(|_| err!(InvalidInput, "The password is not UTF-8"))?;
     let utf16 = password.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
 
     // RFC 2759 §4: the hash is of the user name without its domain, while the name is sent as it is
@@ -158,7 +162,7 @@ fn respond_with(
     let mut data = BytesMut::with_capacity(len);
     data.put_u8(OP_RESPONSE);
     data.put_u8(id);
-    data.put_u16(u16::try_from(len).context("The user name is too long")?);
+    data.put_u16(u16::try_from(len).map_err(|_| err!(InvalidInput, "The user name is too long"))?);
     data.put_u8(RESPONSE_VALUE_LEN);
     data.put_slice(peer_challenge);
     data.put_bytes(0, 8);
@@ -182,7 +186,7 @@ fn sha1(parts: &[&[u8]]) -> [u8; 20] {
 }
 
 /// RFC 2759 §8.5: the challenge encrypted with DES under each seven octets of the zero-padded password hash.
-fn challenge_response(challenge: &[u8], password_hash: &[u8; 16]) -> anyhow::Result<[u8; NT_RESPONSE_LEN]> {
+fn challenge_response(challenge: &[u8], password_hash: &[u8; 16]) -> Result<[u8; NT_RESPONSE_LEN]> {
     let mut padded = [0u8; 21];
     padded[..16].copy_from_slice(password_hash);
 
@@ -206,7 +210,7 @@ fn expand_des_key(key: &[u8; 7]) -> [u8; 8] {
 
 /// Triple DES with one key three times over is DES, which itself is in OpenSSL's legacy provider and need not
 /// be there.
-fn des(key: &[u8; 8], block: &[u8]) -> anyhow::Result<Vec<u8>> {
+fn des(key: &[u8; 8], block: &[u8]) -> Result<Vec<u8>> {
     let mut crypter = Crypter::new(Cipher::des_ede3_ecb(), Mode::Encrypt, &key.repeat(3), None)?;
     crypter.pad(false);
     let mut out = vec![0u8; block.len() + 8];

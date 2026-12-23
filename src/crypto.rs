@@ -1,4 +1,5 @@
-use anyhow::{Context, anyhow};
+//! The algorithms of both IKE versions and of ESP, by OpenSSL.
+
 use bytes::{Bytes, BytesMut};
 use openssl::{
     bn::{BigNum, BigNumContext},
@@ -16,6 +17,8 @@ use openssl::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::error::{Context, Result};
+#[cfg(feature = "ikev1")]
 use crate::ikev1::model::{IkeEncryptionAlgorithm, TransformId};
 
 // RFC2409: Oakley group 2
@@ -42,16 +45,24 @@ const G14_P: &[u8] = &[
     255, 255, 255,
 ];
 
+/// A hash function, also used as an HMAC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum DigestType {
-    Md5,  // Cryptographically broken
-    Sha1, // Deprecated for signatures
+    /// Broken. Only for Check Point gateways that offer nothing else.
+    Md5,
+    /// Broken for signatures, still sound as an HMAC.
+    Sha1,
+    /// SHA-256
     Sha256,
+    /// SHA-384
     Sha384,
+    /// SHA-512
     Sha512,
 }
 
 impl DigestType {
+    /// Whether the function is broken for signatures.
     pub fn is_deprecated(&self) -> bool {
         matches!(self, DigestType::Md5 | DigestType::Sha1)
     }
@@ -82,7 +93,7 @@ impl DigestType {
     /// because a [`crate::certs::ClientCertificate`] may hold its private key
     /// in a token or in the Windows store, and can only PKCS#1-pad and encrypt
     /// whatever it is handed.
-    pub fn digest_info(&self, data: &[u8]) -> anyhow::Result<Bytes> {
+    pub fn digest_info(&self, data: &[u8]) -> Result<Bytes> {
         let prefix: &[u8] = match self {
             DigestType::Md5 => &[
                 0x30, 0x20, 0x30, 0x0c, 0x06, 0x08, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x05, 0x05, 0x00, 0x04,
@@ -125,6 +136,7 @@ pub(crate) fn mac_eq(expected: &[u8], received: &[u8]) -> bool {
 
 /// How a certificate's key signs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SignatureScheme {
     /// RSASSA-PKCS1-v1_5 padding over the data itself, with nothing to say what it is. IKEv1 signs its hash so.
     RsaPkcs1Raw,
@@ -153,7 +165,7 @@ impl SignatureScheme {
     }
 
     /// What a token or system key store that does not hash is given to sign.
-    pub fn prepare(self, data: &[u8]) -> anyhow::Result<Bytes> {
+    pub fn prepare(self, data: &[u8]) -> Result<Bytes> {
         match self {
             Self::RsaPkcs1Raw | Self::Ed25519 => Ok(Bytes::copy_from_slice(data)),
             Self::RsaPkcs1(digest) => digest.digest_info(data),
@@ -161,7 +173,8 @@ impl SignatureScheme {
         }
     }
 
-    pub fn sign(self, key: &PKeyRef<Private>, data: &[u8]) -> anyhow::Result<Bytes> {
+    /// Signs `data`, hashing it first where the scheme does.
+    pub fn sign(self, key: &PKeyRef<Private>, data: &[u8]) -> Result<Bytes> {
         let signature = match self {
             Self::RsaPkcs1Raw | Self::RsaPkcs1(_) => {
                 let mut buf = vec![0u8; key.size()];
@@ -192,11 +205,11 @@ impl SignatureScheme {
         salt_len: Option<u8>,
         data: &[u8],
         signature: &[u8],
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(self.fits(key), "{self:?} does not fit the certificate's key");
+    ) -> Result<()> {
+        ensure!(self.fits(key), Crypto, "{self:?} does not fit the certificate's key");
 
         let verified = match self {
-            Self::RsaPkcs1Raw => anyhow::bail!("A raw signature names no digest to verify it with"),
+            Self::RsaPkcs1Raw => bail!(Crypto, "A raw signature names no digest to verify it with"),
             Self::RsaPkcs1(digest) | Self::Ecdsa(digest) => {
                 Verifier::new(digest.into(), key)?.verify_oneshot(signature, data)
             }
@@ -219,8 +232,8 @@ impl SignatureScheme {
 
 /// The DER form of an ECDSA signature given as `r | s`, both of the curve's length: what tokens return, and what
 /// the AUTH methods of RFC 4754 carry.
-pub fn ecdsa_to_der(raw: &[u8]) -> anyhow::Result<Bytes> {
-    anyhow::ensure!(
+pub fn ecdsa_to_der(raw: &[u8]) -> Result<Bytes> {
+    ensure!(
         !raw.is_empty() && raw.len().is_multiple_of(2),
         "Malformed ECDSA signature"
     );
@@ -230,7 +243,7 @@ pub fn ecdsa_to_der(raw: &[u8]) -> anyhow::Result<Bytes> {
 }
 
 /// The reverse of [`ecdsa_to_der`], for a curve whose coordinates have `len` octets.
-pub fn ecdsa_from_der(der: &[u8], len: usize) -> anyhow::Result<Bytes> {
+pub fn ecdsa_from_der(der: &[u8], len: usize) -> Result<Bytes> {
     let signature = EcdsaSig::from_der(der)?;
     let mut raw = signature.r().to_vec_padded(len as i32)?;
     raw.extend(signature.s().to_vec_padded(len as i32)?);
@@ -253,12 +266,16 @@ impl From<DigestType> for MessageDigest {
 /// distinct ENCR transforms: ENCR_AES_GCM_8/12/16 (RFC 5282).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum IcvLength {
+    /// 8 octets
     Eight,
+    /// 12 octets
     Twelve,
+    /// 16 octets
     Sixteen,
 }
 
 impl IcvLength {
+    /// The length in octets.
     pub fn size(&self) -> usize {
         match self {
             IcvLength::Eight => 8,
@@ -268,43 +285,54 @@ impl IcvLength {
     }
 }
 
+/// A cipher with its key length.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum CipherType {
+    /// AES-128 in CBC mode
     Aes128Cbc,
+    /// AES-192 in CBC mode
     Aes192Cbc,
+    /// AES-256 in CBC mode
     #[default]
     Aes256Cbc,
+    /// Triple DES in CBC mode, for old gateways only
     DesEde3Cbc,
+    /// AES-128 in GCM mode
     Aes128Gcm(IcvLength),
+    /// AES-192 in GCM mode
     Aes192Gcm(IcvLength),
+    /// AES-256 in GCM mode
     Aes256Gcm(IcvLength),
 }
 
 impl CipherType {
-    pub fn new_for_ike(enc_alg: IkeEncryptionAlgorithm, key_len: usize) -> anyhow::Result<Self> {
+    /// The cipher an IKEv1 gateway chose for the IKE SA. `key_len` is in bytes.
+    #[cfg(feature = "ikev1")]
+    pub fn new_for_ike(enc_alg: IkeEncryptionAlgorithm, key_len: usize) -> Result<Self> {
         match enc_alg {
             IkeEncryptionAlgorithm::AesCbc => match key_len {
                 16 => Ok(Self::Aes128Cbc),
                 24 => Ok(Self::Aes192Cbc),
                 32 => Ok(Self::Aes256Cbc),
-                _ => Err(anyhow!("Unsupported key len: {}", key_len)),
+                _ => Err(err!(Crypto, "Unsupported key len: {}", key_len)),
             },
             IkeEncryptionAlgorithm::DesEde3Cbc => match key_len {
                 24 => Ok(Self::DesEde3Cbc),
-                _ => Err(anyhow!("Unsupported key len: {}", key_len)),
+                _ => Err(err!(Crypto, "Unsupported key len: {}", key_len)),
             },
-            _ => Err(anyhow!("Unsupported encryption algorithm: {:?}", enc_alg)),
+            _ => Err(err!(Crypto, "Unsupported encryption algorithm: {:?}", enc_alg)),
         }
     }
 
     /// IKEv2 transform type 1 (ENCR) transform IDs, RFC 7296 §3.3.2.
-    pub fn new_for_ikev2(transform_id: u16, key_len: usize) -> anyhow::Result<Self> {
-        fn by_key_len<T>(key_len: usize, k128: T, k192: T, k256: T) -> anyhow::Result<T> {
+    pub fn new_for_ikev2(transform_id: u16, key_len: usize) -> Result<Self> {
+        fn by_key_len<T>(key_len: usize, k128: T, k192: T, k256: T) -> Result<T> {
             match key_len {
                 16 => Ok(k128),
                 24 => Ok(k192),
                 32 => Ok(k256),
-                _ => Err(anyhow!("Unsupported key len: {}", key_len)),
+                _ => Err(err!(Crypto, "Unsupported key len: {}", key_len)),
             }
         }
 
@@ -312,7 +340,7 @@ impl CipherType {
             // ENCR_3DES
             3 => match key_len {
                 24 => Ok(Self::DesEde3Cbc),
-                _ => Err(anyhow!("Unsupported key len: {}", key_len)),
+                _ => Err(err!(Crypto, "Unsupported key len: {}", key_len)),
             },
             // ENCR_AES_CBC
             12 => by_key_len(key_len, Self::Aes128Cbc, Self::Aes192Cbc, Self::Aes256Cbc),
@@ -330,20 +358,22 @@ impl CipherType {
                     Self::Aes256Gcm(icv),
                 )
             }
-            other => Err(anyhow!("Unsupported IKEv2 encryption transform: {}", other)),
+            other => Err(err!(Crypto, "Unsupported IKEv2 encryption transform: {}", other)),
         }
     }
 
-    pub fn new_for_esp(transform_id: TransformId, key_len: usize) -> anyhow::Result<Self> {
+    /// The cipher an IKEv1 gateway chose for ESP. `key_len` is in bytes.
+    #[cfg(feature = "ikev1")]
+    pub fn new_for_esp(transform_id: TransformId, key_len: usize) -> Result<Self> {
         match transform_id {
             TransformId::EspAesCbc => match key_len {
                 16 => Ok(Self::Aes128Cbc),
                 24 => Ok(Self::Aes192Cbc),
                 32 => Ok(Self::Aes256Cbc),
-                _ => Err(anyhow!("Unsupported key len: {}", key_len)),
+                _ => Err(err!(Crypto, "Unsupported key len: {}", key_len)),
             },
             TransformId::Esp3Des => Ok(Self::DesEde3Cbc),
-            _ => Err(anyhow!("Unsupported transform id: {:?}", transform_id)),
+            _ => Err(err!(Crypto, "Unsupported transform id: {:?}", transform_id)),
         }
     }
 
@@ -418,12 +448,19 @@ impl From<CipherType> for Cipher {
     }
 }
 
+/// A Diffie-Hellman group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum GroupType {
+    /// The 1024-bit MODP group, group 2 (RFC 2409 §6.2). Too weak for anything but gateways that have no other.
     Oakley2,
+    /// The 2048-bit MODP group, group 14 (RFC 3526 §3)
     Oakley14,
+    /// The NIST curve P-256, group 19 (RFC 5903)
     EcP256,
+    /// The NIST curve P-384, group 20 (RFC 5903)
     EcP384,
+    /// The NIST curve P-521, group 21 (RFC 5903)
     EcP521,
     /// RFC 8031
     X25519,
@@ -443,7 +480,8 @@ impl GroupType {
         }
     }
 
-    pub fn from_group_id(group_id: u16) -> anyhow::Result<Self> {
+    /// The group with the given number; the opposite of [`GroupType::group_id`].
+    pub fn from_group_id(group_id: u16) -> Result<Self> {
         match group_id {
             2 => Ok(GroupType::Oakley2),
             14 => Ok(GroupType::Oakley14),
@@ -451,10 +489,11 @@ impl GroupType {
             20 => Ok(GroupType::EcP384),
             21 => Ok(GroupType::EcP521),
             31 => Ok(GroupType::X25519),
-            other => Err(anyhow!("Unsupported Diffie-Hellman group: {}", other)),
+            other => Err(err!(Crypto, "Unsupported Diffie-Hellman group: {}", other)),
         }
     }
 
+    /// Whether this is one of the NIST curves.
     pub fn is_ecp(&self) -> bool {
         matches!(self, GroupType::EcP256 | GroupType::EcP384 | GroupType::EcP521)
     }
@@ -491,16 +530,16 @@ impl GroupType {
         }
     }
 
-    fn nid(&self) -> anyhow::Result<Nid> {
+    fn nid(&self) -> Result<Nid> {
         match self {
             GroupType::EcP256 => Ok(Nid::X9_62_PRIME256V1),
             GroupType::EcP384 => Ok(Nid::SECP384R1),
             GroupType::EcP521 => Ok(Nid::SECP521R1),
-            other => Err(anyhow!("Not an elliptic curve group: {:?}", other)),
+            other => Err(err!(Crypto, "Not an elliptic curve group: {:?}", other)),
         }
     }
 
-    fn ec_group(&self) -> anyhow::Result<EcGroup> {
+    fn ec_group(&self) -> Result<EcGroup> {
         Ok(EcGroup::from_curve_name(self.nid()?)?)
     }
 }
@@ -513,7 +552,7 @@ enum KeyExchange {
 }
 
 impl KeyExchange {
-    fn generate(group: GroupType) -> anyhow::Result<Self> {
+    fn generate(group: GroupType) -> Result<Self> {
         if group.is_ecp() {
             let ec_group = group.ec_group()?;
             Ok(KeyExchange::Ecp(PKey::from_ec_key(EcKey::generate(&ec_group)?)?))
@@ -523,7 +562,7 @@ impl KeyExchange {
             let p = BigNum::from_slice(match group {
                 GroupType::Oakley2 => G2_P,
                 GroupType::Oakley14 => G14_P,
-                other => return Err(anyhow!("No MODP prime for group: {:?}", other)),
+                other => return Err(err!(Crypto, "No MODP prime for group: {:?}", other)),
             })?;
             Ok(KeyExchange::Modp(
                 Dh::from_pqg(p, None, BigNum::from_u32(2)?)?.generate_key()?,
@@ -535,15 +574,21 @@ impl KeyExchange {
 /// Left-pad `data` with zeroes to exactly `len` octets. IKE carries both the
 /// KE payload and the shared secret as fixed-width big-endian integers, but
 /// `BigNum` renders them without leading zeroes.
-fn left_pad(data: &[u8], len: usize) -> anyhow::Result<Bytes> {
+fn left_pad(data: &[u8], len: usize) -> Result<Bytes> {
     if data.len() > len {
-        return Err(anyhow!("Value of {} bytes exceeds the expected {}", data.len(), len));
+        return Err(err!(
+            Crypto,
+            "Value of {} bytes exceeds the expected {}",
+            data.len(),
+            len
+        ));
     }
     let mut out = BytesMut::zeroed(len - data.len());
     out.extend_from_slice(data);
     Ok(out.freeze())
 }
 
+/// The algorithms of an IKE SA and our key pair for its key exchange, which is generated on creation.
 pub struct Crypto {
     kex: KeyExchange,
     digest: MessageDigest,
@@ -558,7 +603,7 @@ pub struct Crypto {
 impl Crypto {
     /// IKEv1 parameters, where a single negotiated hash algorithm serves as
     /// PRF, integrity function and hash.
-    pub fn with_parameters(digest: DigestType, cipher: CipherType, group: GroupType) -> anyhow::Result<Self> {
+    pub fn with_parameters(digest: DigestType, cipher: CipherType, group: GroupType) -> Result<Self> {
         Ok(Self {
             kex: KeyExchange::generate(group)?,
             digest: digest.into(),
@@ -578,6 +623,7 @@ impl Crypto {
         self
     }
 
+    /// Override the PRF in place, see [`Crypto::with_prf`].
     pub fn set_prf(&mut self, prf: DigestType) {
         self.prf_digest = prf.into();
         self.prf_type = prf;
@@ -601,7 +647,8 @@ impl Crypto {
         self.cipher_type = cipher;
     }
 
-    pub fn public_key(&self) -> anyhow::Result<Bytes> {
+    /// Our public key as it goes in a KE payload, [`GroupType::public_key_len`] bytes long.
+    pub fn public_key(&self) -> Result<Bytes> {
         match &self.kex {
             KeyExchange::Modp(dh) => left_pad(&dh.public_key().to_vec(), self.group_type.public_key_len()),
             KeyExchange::Ecp(pkey) => {
@@ -621,7 +668,9 @@ impl Crypto {
         }
     }
 
-    pub fn shared_secret(&self, public_key: &[u8]) -> anyhow::Result<Bytes> {
+    /// The Diffie-Hellman shared secret with the peer's public key, [`GroupType::shared_secret_len`] bytes long.
+    /// Fails for a key that is not a valid one of the group.
+    pub fn shared_secret(&self, public_key: &[u8]) -> Result<Bytes> {
         match &self.kex {
             KeyExchange::Modp(dh) => {
                 let peer = BigNum::from_slice(public_key)?;
@@ -632,7 +681,7 @@ impl Crypto {
                 limit.checked_sub(dh.prime_p(), &one)?;
 
                 if peer <= one || peer >= limit {
-                    return Err(anyhow!("Peer public key is out of range"));
+                    return Err(err!(Crypto, "Peer public key is out of range"));
                 }
 
                 left_pad(&dh.compute_key(&peer)?, self.group_type.shared_secret_len())
@@ -640,7 +689,8 @@ impl Crypto {
             KeyExchange::Ecp(pkey) => {
                 let expected = self.group_type.public_key_len();
                 if public_key.len() != expected {
-                    return Err(anyhow!(
+                    return Err(err!(
+                        Crypto,
                         "Peer public key is {} bytes, expected {}",
                         public_key.len(),
                         expected
@@ -676,7 +726,7 @@ impl Crypto {
         }
     }
 
-    fn hmac<I, R>(&self, digest: MessageDigest, key: &[u8], data: I) -> anyhow::Result<Bytes>
+    fn hmac<I, R>(&self, digest: MessageDigest, key: &[u8], data: I) -> Result<Bytes>
     where
         I: IntoIterator<Item = R>,
         R: AsRef<[u8]>,
@@ -691,7 +741,8 @@ impl Crypto {
         Ok(signer.sign_to_vec()?.into())
     }
 
-    pub fn prf<I, R>(&self, key: &[u8], data: I) -> anyhow::Result<Bytes>
+    /// The negotiated PRF over the concatenation of `data`.
+    pub fn prf<I, R>(&self, key: &[u8], data: I) -> Result<Bytes>
     where
         I: IntoIterator<Item = R>,
         R: AsRef<[u8]>,
@@ -706,7 +757,7 @@ impl Crypto {
     /// T1 = prf(K, S | 0x01)
     /// Tn = prf(K, T(n-1) | S | n)
     /// ```
-    pub fn prf_plus(&self, key: &[u8], seed: &[u8], out_len: usize) -> anyhow::Result<Bytes> {
+    pub fn prf_plus(&self, key: &[u8], seed: &[u8], out_len: usize) -> Result<Bytes> {
         let mut out = BytesMut::with_capacity(out_len);
         let mut block = Bytes::new();
         let mut counter = 0u8;
@@ -725,7 +776,7 @@ impl Crypto {
     }
 
     /// Integrity checksum truncated per the negotiated integrity transform.
-    pub fn integrity<I, R>(&self, key: &[u8], data: I) -> anyhow::Result<Bytes>
+    pub fn integrity<I, R>(&self, key: &[u8], data: I) -> Result<Bytes>
     where
         I: IntoIterator<Item = R>,
         R: AsRef<[u8]>,
@@ -735,7 +786,8 @@ impl Crypto {
         Ok(mac)
     }
 
-    pub fn hash<I, R>(&self, data: I) -> anyhow::Result<Bytes>
+    /// The negotiated hash over the concatenation of `data`.
+    pub fn hash<I, R>(&self, data: I) -> Result<Bytes>
     where
         I: IntoIterator<Item = R>,
         R: AsRef<[u8]>,
@@ -747,9 +799,10 @@ impl Crypto {
         Ok(hasher.finish()?.to_vec().into())
     }
 
-    fn enc_dec(&self, mode: Mode, key: &[u8], data: &[u8], iv: &[u8]) -> anyhow::Result<Bytes> {
+    fn enc_dec(&self, mode: Mode, key: &[u8], data: &[u8], iv: &[u8]) -> Result<Bytes> {
         if self.cipher_type.is_aead() {
-            return Err(anyhow!(
+            return Err(err!(
+                Crypto,
                 "Cipher {:?} is AEAD, use encrypt_aead/decrypt_aead",
                 self.cipher_type
             ));
@@ -764,18 +817,20 @@ impl Crypto {
         Ok(out.into())
     }
 
-    pub fn encrypt(&self, key: &[u8], data: &[u8], iv: &[u8]) -> anyhow::Result<Bytes> {
+    /// CBC encryption. `data` has to be a multiple of the block size.
+    pub fn encrypt(&self, key: &[u8], data: &[u8], iv: &[u8]) -> Result<Bytes> {
         self.enc_dec(Mode::Encrypt, key, data, iv)
     }
 
-    pub fn decrypt(&self, key: &[u8], data: &[u8], iv: &[u8]) -> anyhow::Result<Bytes> {
+    /// CBC decryption. The padding is left in place.
+    pub fn decrypt(&self, key: &[u8], data: &[u8], iv: &[u8]) -> Result<Bytes> {
         self.enc_dec(Mode::Decrypt, key, data, iv)
     }
 
     /// AEAD encryption. `nonce` is the full salt || IV value; `aad` is the
     /// associated data authenticated but not encrypted. Returns
     /// `ciphertext || ICV`.
-    pub fn encrypt_aead(&self, key: &[u8], data: &[u8], nonce: &[u8], aad: &[u8]) -> anyhow::Result<Bytes> {
+    pub fn encrypt_aead(&self, key: &[u8], data: &[u8], nonce: &[u8], aad: &[u8]) -> Result<Bytes> {
         self.check_aead(key, nonce)?;
 
         let mut crypter = Crypter::new(self.cipher, Mode::Encrypt, key, Some(nonce))?;
@@ -796,12 +851,12 @@ impl Crypto {
 
     /// AEAD decryption. `data` is `ciphertext || ICV`; fails if the ICV does
     /// not authenticate both the ciphertext and `aad`.
-    pub fn decrypt_aead(&self, key: &[u8], data: &[u8], nonce: &[u8], aad: &[u8]) -> anyhow::Result<Bytes> {
+    pub fn decrypt_aead(&self, key: &[u8], data: &[u8], nonce: &[u8], aad: &[u8]) -> Result<Bytes> {
         self.check_aead(key, nonce)?;
 
         let icv_len = self.cipher_type.icv_len();
         if data.len() < icv_len {
-            return Err(anyhow!("AEAD ciphertext is shorter than its ICV"));
+            return Err(err!(Crypto, "AEAD ciphertext is shorter than its ICV"));
         }
         let (ciphertext, icv) = data.split_at(data.len() - icv_len);
 
@@ -818,19 +873,21 @@ impl Crypto {
         Ok(out.into())
     }
 
-    fn check_aead(&self, key: &[u8], nonce: &[u8]) -> anyhow::Result<()> {
+    fn check_aead(&self, key: &[u8], nonce: &[u8]) -> Result<()> {
         if !self.cipher_type.is_aead() {
-            return Err(anyhow!("Cipher {:?} is not AEAD", self.cipher_type));
+            return Err(err!(Crypto, "Cipher {:?} is not AEAD", self.cipher_type));
         }
         if key.len() != self.cipher_type.key_len() {
-            return Err(anyhow!(
+            return Err(err!(
+                Crypto,
                 "AEAD key is {} bytes, expected {}",
                 key.len(),
                 self.cipher_type.key_len()
             ));
         }
         if nonce.len() != self.cipher_type.nonce_len() {
-            return Err(anyhow!(
+            return Err(err!(
+                Crypto,
                 "AEAD nonce is {} bytes, expected {}",
                 nonce.len(),
                 self.cipher_type.nonce_len()
@@ -839,10 +896,12 @@ impl Crypto {
         Ok(())
     }
 
+    /// The block size of the cipher in bytes, which is what plaintext is padded to.
     pub fn block_size(&self) -> usize {
         self.cipher_type.block_size()
     }
 
+    /// The key length of the cipher in bytes, without the salt of an AEAD one.
     pub fn key_len(&self) -> usize {
         self.cipher_type.key_len()
     }
@@ -852,46 +911,57 @@ impl Crypto {
         self.cipher_type.key_material_len()
     }
 
+    /// The length in bytes of the salt drawn with the key of an AEAD cipher.
     pub fn salt_len(&self) -> usize {
         self.cipher_type.salt_len()
     }
 
+    /// The length in bytes of the IV sent with each message.
     pub fn iv_len(&self) -> usize {
         self.cipher_type.iv_len()
     }
 
+    /// The length in bytes of an AEAD cipher's tag, 0 for the others.
     pub fn icv_len(&self) -> usize {
         self.cipher_type.icv_len()
     }
 
+    /// Whether the cipher authenticates what it encrypts.
     pub fn is_aead(&self) -> bool {
         self.cipher_type.is_aead()
     }
 
+    /// The output length of the hash in bytes.
     pub fn hash_len(&self) -> usize {
         self.digest.size()
     }
 
+    /// The output length of the PRF in bytes.
     pub fn prf_len(&self) -> usize {
         self.prf_digest.size()
     }
 
+    /// The length in bytes of a truncated integrity checksum.
     pub fn integrity_len(&self) -> usize {
         self.digest_type.integrity_len()
     }
 
+    /// The digest used for hashing and integrity.
     pub fn digest_type(&self) -> DigestType {
         self.digest_type
     }
 
+    /// The digest the PRF is based on.
     pub fn prf_type(&self) -> DigestType {
         self.prf_type
     }
 
+    /// The cipher.
     pub fn cipher_type(&self) -> CipherType {
         self.cipher_type
     }
 
+    /// The group of our key pair.
     pub fn group_type(&self) -> GroupType {
         self.group_type
     }
@@ -903,13 +973,7 @@ impl Crypto {
     /// RFC 7296 §3.8 only says implementations SHOULD support SHA-1 here, so
     /// the caller passes the hash to try; there is nothing on the wire that
     /// names it (that is what RFC 7427 method 14 added).
-    pub fn verify_rsa_signature(
-        &self,
-        data: &[u8],
-        signature: &[u8],
-        cert: &[u8],
-        digest: DigestType,
-    ) -> anyhow::Result<()> {
+    pub fn verify_rsa_signature(&self, data: &[u8], signature: &[u8], cert: &[u8], digest: DigestType) -> Result<()> {
         let public_key = X509::from_der(cert)?.public_key()?;
 
         let mut verifier = Verifier::new(digest.into(), &public_key)?;
@@ -921,7 +985,9 @@ impl Crypto {
             .context("Signature verification failed!")
     }
 
-    pub fn verify_signature(&self, hash: &[u8], signature: &[u8], cert: &[u8]) -> anyhow::Result<()> {
+    /// Verifies an IKEv1 signature: RSASSA-PKCS1-v1_5 padding over the bare hash, without a DigestInfo (RFC 2409
+    /// §5.1).
+    pub fn verify_signature(&self, hash: &[u8], signature: &[u8], cert: &[u8]) -> Result<()> {
         let rsa = X509::from_der(cert)?.public_key()?.rsa()?;
 
         let mut buf = vec![0u8; rsa.size() as usize];

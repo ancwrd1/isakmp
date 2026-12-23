@@ -9,12 +9,12 @@ use std::{
     io::{Cursor, Read},
 };
 
-use anyhow::anyhow;
 use byteorder::{BigEndian, ReadBytesExt};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tracing::trace;
 
 use crate::{
+    error::Result,
     ikev1::model::{
         AttributesPayloadType, CertificateType, NotifyMessageType, PayloadType, ProtocolId, Situation, SituationData,
         SituationFlags, TransformId, is_sensitive_config_attribute,
@@ -23,10 +23,14 @@ use crate::{
     payload::{BasicPayload, PAYLOAD_HEADER_LEN, PayloadLike, read_next_payload, read_to_end, write_payload},
 };
 
+/// Security association payload, RFC 2408 §3.4.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct SecurityAssociationPayload {
+    /// The domain of interpretation, 1 for IPsec.
     pub doi: u32,
+    /// The situation, with the domain of interpretation of IPsec.
     pub situation: Option<Situation>,
+    /// The proposals.
     pub payloads: Vec<Payload>,
 }
 
@@ -83,7 +87,7 @@ impl PayloadLike for SecurityAssociationPayload {
             .fold(sit_len, |len, p| len + PAYLOAD_HEADER_LEN + p.len())
     }
 
-    fn parse<R: Read>(reader: &mut R) -> anyhow::Result<Self> {
+    fn parse<R: Read>(reader: &mut R) -> Result<Self> {
         let doi = reader.read_u32::<BigEndian>()?;
         let situation_flags = SituationFlags::from_bits_retain(reader.read_u32::<BigEndian>()?);
 
@@ -115,7 +119,7 @@ impl PayloadLike for SecurityAssociationPayload {
 }
 
 impl SituationData {
-    fn parse<R: Read>(reader: &mut R) -> anyhow::Result<Self> {
+    fn parse<R: Read>(reader: &mut R) -> Result<Self> {
         let level_length = reader.read_u16::<BigEndian>()?;
         reader.read_u16::<BigEndian>()?;
         let mut level = vec![0u8; level_length as usize];
@@ -133,11 +137,16 @@ impl SituationData {
     }
 }
 
+/// Proposal payload, RFC 2408 §3.5.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct ProposalPayload {
+    /// The number of the proposal. Those with the same one apply together.
     pub proposal_num: u8,
+    /// The protocol the proposal is for.
     pub protocol_id: ProtocolId,
+    /// The SPI the sender receives on.
     pub spi: Bytes,
+    /// The alternatives, in order of preference.
     pub transforms: Vec<TransformPayload>,
 }
 
@@ -166,7 +175,7 @@ impl PayloadLike for ProposalPayload {
             .fold(4 + (self.spi.len() & 255), |len, p| len + PAYLOAD_HEADER_LEN + p.len())
     }
 
-    fn parse<R: Read>(reader: &mut R) -> anyhow::Result<Self> {
+    fn parse<R: Read>(reader: &mut R) -> Result<Self> {
         let proposal_num = reader.read_u8()?;
         let protocol_id: ProtocolId = reader.read_u8()?.into();
         let spi_len = reader.read_u8()? as usize;
@@ -189,7 +198,7 @@ impl PayloadLike for ProposalPayload {
                 transforms,
             })
         } else {
-            Err(anyhow!(
+            Err(err!(
                 "Transform count mismatch: expected {}, got {}",
                 num_transforms,
                 transforms.len()
@@ -198,12 +207,18 @@ impl PayloadLike for ProposalPayload {
     }
 }
 
+/// Notification payload, RFC 2408 §3.14.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct NotificationPayload {
+    /// The domain of interpretation, 1 for IPsec.
     pub doi: u32,
+    /// The protocol of the SA it is about.
     pub protocol_id: ProtocolId,
+    /// What it says.
     pub message_type: NotifyMessageType,
+    /// The SPI of the SA it is about.
     pub spi: Bytes,
+    /// What goes with the message type.
     pub data: Bytes,
 }
 
@@ -225,7 +240,7 @@ impl PayloadLike for NotificationPayload {
         8 + (self.spi.len() & 255) + self.data.len()
     }
 
-    fn parse<R: Read>(reader: &mut R) -> anyhow::Result<Self> {
+    fn parse<R: Read>(reader: &mut R) -> Result<Self> {
         let doi = reader.read_u32::<BigEndian>()?;
         let protocol_id: ProtocolId = reader.read_u8()?.into();
         let spi_len = reader.read_u8()? as usize;
@@ -242,11 +257,16 @@ impl PayloadLike for NotificationPayload {
     }
 }
 
+/// Delete payload, RFC 2408 §3.15: the sender no longer has these SAs.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct DeletePayload {
+    /// The domain of interpretation, 1 for IPsec.
     pub doi: u32,
+    /// The protocol of the SAs.
     pub protocol_id: ProtocolId,
+    /// The length of each SPI in octets.
     pub spi_size: u8,
+    /// The SPIs of the SAs.
     pub spi: Vec<Bytes>,
 }
 
@@ -268,25 +288,37 @@ impl PayloadLike for DeletePayload {
         self.spi.iter().fold(8, |len, s| len + s.len())
     }
 
-    fn parse<R: Read>(reader: &mut R) -> anyhow::Result<Self> {
+    fn parse<R: Read>(reader: &mut R) -> Result<Self> {
         let doi = reader.read_u32::<BigEndian>()?;
         let protocol_id: ProtocolId = reader.read_u8()?.into();
-        let spi_len = reader.read_u8()?;
-        let mut spi_data = vec![0u8; spi_len as _];
-        reader.read_exact(&mut spi_data)?;
+        let spi_size = reader.read_u8()?;
+        let count = reader.read_u16::<BigEndian>()?;
+        let mut spi_data = Vec::new();
+        reader.read_to_end(&mut spi_data)?;
+        ensure!(spi_size != 0 || spi_data.is_empty(), "Delete payload with empty SPIs");
+
+        // Fewer SPIs than announced are fine: our own payload for an IKE SA counts the two halves of its 16 octets.
         Ok(Self {
             doi,
             protocol_id,
-            spi_size: spi_len,
-            spi: spi_data.chunks(spi_len as _).map(Bytes::copy_from_slice).collect(),
+            spi_size,
+            spi: spi_data
+                .chunks(usize::from(spi_size).max(1))
+                .take(count.into())
+                .map(Bytes::copy_from_slice)
+                .collect(),
         })
     }
 }
 
+/// Transform payload, RFC 2408 §3.6: one combination of algorithms.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct TransformPayload {
+    /// The number of the transform within its proposal.
     pub transform_num: u8,
+    /// The cipher for ESP, or `KEY_IKE` for an IKE SA.
     pub transform_id: TransformId,
+    /// The rest of the algorithms and their parameters.
     pub attributes: Vec<DataAttribute>,
 }
 
@@ -308,7 +340,7 @@ impl PayloadLike for TransformPayload {
         self.attributes.iter().fold(4, |len, a| len + a.len())
     }
 
-    fn parse<R: Read>(reader: &mut R) -> anyhow::Result<Self> {
+    fn parse<R: Read>(reader: &mut R) -> Result<Self> {
         let transform_num = reader.read_u8()?;
         let transform_id = reader.read_u8()?.into();
         reader.read_u16::<BigEndian>()?;
@@ -321,11 +353,16 @@ impl PayloadLike for TransformPayload {
     }
 }
 
+/// Identification payload, RFC 2407 §4.6.2.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct IdentificationPayload {
+    /// The type of the identity, see [`IdentityType`](crate::ikev1::model::IdentityType).
     pub id_type: u8,
+    /// The IP protocol the identity is limited to, 0 for all.
     pub protocol_id: u8,
+    /// The port the identity is limited to, 0 for all.
     pub port: u16,
+    /// The identity, in the form its type calls for.
     pub data: Bytes,
 }
 
@@ -345,7 +382,7 @@ impl PayloadLike for IdentificationPayload {
         4 + self.data.len()
     }
 
-    fn parse<R: Read>(reader: &mut R) -> anyhow::Result<Self> {
+    fn parse<R: Read>(reader: &mut R) -> Result<Self> {
         let id_type = reader.read_u8()?;
         let protocol_id = reader.read_u8()?;
         let port = reader.read_u16::<BigEndian>()?;
@@ -358,9 +395,12 @@ impl PayloadLike for IdentificationPayload {
     }
 }
 
+/// Certificate and certificate request payloads, RFC 2408 §3.9 and §3.10.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct CertificatePayload {
+    /// The encoding of the data.
     pub certificate_type: CertificateType,
+    /// The certificate, or in a request the name of an acceptable authority.
     pub data: Bytes,
 }
 
@@ -376,7 +416,7 @@ impl PayloadLike for CertificatePayload {
         1 + self.data.len()
     }
 
-    fn parse<R: Read>(reader: &mut R) -> anyhow::Result<Self> {
+    fn parse<R: Read>(reader: &mut R) -> Result<Self> {
         let certificate_type: CertificateType = reader.read_u8()?.into();
         Ok(Self {
             certificate_type,
@@ -389,8 +429,11 @@ impl PayloadLike for CertificatePayload {
 /// IKEv2 configuration payload.
 #[derive(Clone, Default, Eq, PartialEq)]
 pub struct AttributesPayload {
+    /// Whether this asks for something, answers, sets something or acknowledges it.
     pub attributes_payload_type: AttributesPayloadType,
+    /// Tells apart the transactions that share a Message ID.
     pub identifier: u16,
+    /// The attributes.
     pub attributes: Vec<DataAttribute>,
 }
 
@@ -411,7 +454,7 @@ impl PayloadLike for AttributesPayload {
         self.attributes.iter().fold(4, |len, attr| len + attr.len())
     }
 
-    fn parse<R: Read>(reader: &mut R) -> anyhow::Result<Self> {
+    fn parse<R: Read>(reader: &mut R) -> Result<Self> {
         let attributes_payload_type: AttributesPayloadType = reader.read_u8()?.into();
         reader.read_u8()?;
         let identifier = reader.read_u16::<BigEndian>()?;
@@ -451,7 +494,7 @@ impl fmt::Debug for AttributesPayload {
 
 /// Reads data attributes until the reader is exhausted, as a transform and an
 /// attributes payload both do.
-fn parse_attributes<R: Read>(reader: &mut R) -> anyhow::Result<Vec<DataAttribute>> {
+fn parse_attributes<R: Read>(reader: &mut R) -> Result<Vec<DataAttribute>> {
     let mut cursor = Cursor::new(read_to_end(reader)?);
     let mut attributes = Vec::new();
     while cursor.has_remaining() {
@@ -460,29 +503,50 @@ fn parse_attributes<R: Read>(reader: &mut R) -> anyhow::Result<Vec<DataAttribute
     Ok(attributes)
 }
 
+/// A payload of an IKEv1 message.
 #[derive(Debug, Clone, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Payload {
+    /// The offer or choice of algorithms
     SecurityAssociation(SecurityAssociationPayload),
+    /// A proposal, within a security association
     Proposal(ProposalPayload),
+    /// A notification
     Notification(NotificationPayload),
+    /// SAs the sender no longer has
     Delete(DeletePayload),
+    /// A transform, within a proposal
     Transform(TransformPayload),
+    /// An extension the sender supports
     VendorId(BasicPayload),
+    /// A Diffie-Hellman public key
     KeyExchange(BasicPayload),
+    /// A nonce
     Nonce(BasicPayload),
+    /// The identity of the sender
     Identification(IdentificationPayload),
+    /// A hash that authenticates the message
     Hash(BasicPayload),
+    /// A certificate
     Certificate(CertificatePayload),
+    /// What certificate the sender would like
     CertificateRequest(CertificatePayload),
+    /// A signature that authenticates the sender
     Signature(BasicPayload),
+    /// Attributes of the configuration method, also used for authentication
     Attributes(AttributesPayload),
+    /// A hash of an address and port, to detect NAT (RFC 3947 §3.2)
     Natd(BasicPayload),
+    /// The certificate of the machine, a Check Point extension
     MachineCertificate(CertificatePayload),
+    /// A signature with the machine's key, a Check Point extension
     MachineSignature(BasicPayload),
+    /// Any other payload, with its type
     Other(PayloadType, BasicPayload),
 }
 
 impl Payload {
+    /// Encodes the body, without the generic header.
     pub fn to_bytes(&self) -> Bytes {
         match self {
             Payload::SecurityAssociation(p) => p.to_bytes(),
@@ -504,6 +568,7 @@ impl Payload {
         }
     }
 
+    /// Length of the body, without the generic header.
     pub fn len(&self) -> usize {
         match self {
             Payload::SecurityAssociation(p) => p.len(),
@@ -526,10 +591,12 @@ impl Payload {
     }
 
     // never empty: every payload carries at least its own fixed fields
+    /// Whether the body is empty.
     pub fn is_empty(&self) -> bool {
         false
     }
 
+    /// The type of the payload.
     pub fn as_payload_type(&self) -> PayloadType {
         match self {
             Payload::SecurityAssociation(_) => PayloadType::SecurityAssociation,
@@ -553,7 +620,7 @@ impl Payload {
         }
     }
 
-    fn parse<R: Read>(payload_type: PayloadType, reader: &mut R) -> anyhow::Result<Self> {
+    fn parse<R: Read>(payload_type: PayloadType, reader: &mut R) -> Result<Self> {
         Ok(match payload_type {
             PayloadType::SecurityAssociation => {
                 Payload::SecurityAssociation(SecurityAssociationPayload::parse(reader)?)
@@ -578,7 +645,8 @@ impl Payload {
         })
     }
 
-    pub fn parse_all<R: Read>(next_payload: PayloadType, reader: &mut R) -> anyhow::Result<Vec<Payload>> {
+    /// Decodes a chain of payloads whose first is of the given type.
+    pub fn parse_all<R: Read>(next_payload: PayloadType, reader: &mut R) -> Result<Vec<Payload>> {
         let mut result = Vec::new();
         let mut payload_type = next_payload;
 
@@ -609,5 +677,23 @@ impl Payload {
         }
 
         buf.freeze()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RFC 2408 §3.15: DOI, protocol, SPI size, the number of SPIs, and the SPIs.
+    #[test]
+    fn test_parse_delete_payload() {
+        let data = [0, 0, 0, 1, 3, 4, 0, 2, 1, 2, 3, 4, 5, 6, 7, 8];
+        let payload = DeletePayload::parse(&mut data.as_slice()).unwrap();
+        assert_eq!(payload.protocol_id, ProtocolId::IpsecEsp);
+        assert_eq!(payload.spi, [[1, 2, 3, 4].as_slice(), &[5, 6, 7, 8]]);
+        assert_eq!(payload.to_bytes().as_ref(), data);
+
+        // found by fuzzing: SPIs of no length
+        assert!(DeletePayload::parse(&mut [0, 0, 0, 1, 3, 0, 0, 2, 1].as_slice()).is_err());
     }
 }

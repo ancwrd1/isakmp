@@ -1,26 +1,37 @@
+//! The IKEv2 message and its checks.
+
 use std::io::Cursor;
 
-use anyhow::Context;
 use byteorder::{BigEndian, ReadBytesExt};
 
 use crate::{
+    error::{Context, Result},
     ikev2::{
         model::{ExchangeType, Flags, NotifyType, PayloadType},
         payload::{NotifyPayload, Payload},
+        service::ExchangeRejected,
     },
     message::{IKEV2_VERSION, ISAKMP_HEADER_LEN},
     payload::PAYLOAD_HEADER_LEN,
     transport::CheckInformational,
 };
 
+/// An IKEv2 message (RFC 7296 §3.1), decrypted.
 #[derive(Debug, Clone)]
 pub struct Ikev2Message {
+    /// The SPI of the IKE SA's original initiator.
     pub initiator_spi: u64,
+    /// The SPI of its responder, 0 in the first message.
     pub responder_spi: u64,
+    /// Major and minor version, [`IKEV2_VERSION`].
     pub version: u8,
+    /// The exchange the message is part of.
     pub exchange_type: ExchangeType,
+    /// The header flags.
     pub flags: Flags,
+    /// Counts the requests of each side. A response has that of its request.
     pub message_id: u32,
+    /// The payloads in order, those from within an SK payload in its place.
     pub payloads: Vec<Payload>,
 }
 
@@ -33,9 +44,9 @@ impl Ikev2Message {
     ///
     /// Anything can arrive on the IKE port, e.g. a stray datagram on UDP 4500, and must be rejected
     /// here rather than fail deep inside the decoder.
-    pub fn validate(data: &[u8]) -> anyhow::Result<()> {
+    pub fn validate(data: &[u8]) -> Result<()> {
         if data.len() < ISAKMP_HEADER_LEN {
-            anyhow::bail!("IKEv2 message shorter than its header: {} bytes", data.len());
+            bail!("IKEv2 message shorter than its header: {} bytes", data.len());
         }
 
         let mut reader = Cursor::new(&data[16..]);
@@ -46,10 +57,10 @@ impl Ikev2Message {
         let length = reader.read_u32::<BigEndian>()? as usize;
 
         if version >> 4 != IKEV2_VERSION >> 4 {
-            anyhow::bail!("Not an IKEv2 message: version {:#04x}", version);
+            bail!("Not an IKEv2 message: version {:#04x}", version);
         }
         if length != data.len() {
-            anyhow::bail!("IKEv2 message claims {} bytes, got {}", length, data.len());
+            bail!("IKEv2 message claims {} bytes, got {}", length, data.len());
         }
 
         let body = &data[ISAKMP_HEADER_LEN..];
@@ -61,13 +72,13 @@ impl Ikev2Message {
                 .context("IKEv2 payload header outside the message")?;
             let payload_len = u16::from_be_bytes([header[2], header[3]]) as usize;
             if payload_len < PAYLOAD_HEADER_LEN || offset + payload_len > body.len() {
-                anyhow::bail!("IKEv2 payload length {} outside the message", payload_len);
+                bail!("IKEv2 payload length {} outside the message", payload_len);
             }
             offset += payload_len;
 
             if matches!(next_payload, PayloadType::Encrypted | PayloadType::EncryptedFragment) {
                 if offset != body.len() {
-                    anyhow::bail!("The SK payload must be the last payload in the message");
+                    bail!("The SK payload must be the last payload in the message");
                 }
                 return Ok(());
             }
@@ -75,7 +86,7 @@ impl Ikev2Message {
         }
 
         if offset != body.len() {
-            anyhow::bail!("{} bytes after the last IKEv2 payload", body.len() - offset);
+            bail!("{} bytes after the last IKEv2 payload", body.len() - offset);
         }
 
         Ok(())
@@ -89,10 +100,12 @@ impl Ikev2Message {
             .map_or(PayloadType::None, |p| p.as_payload_type())
     }
 
+    /// Whether this answers a request.
     pub fn is_response(&self) -> bool {
         self.flags.contains(Flags::RESPONSE)
     }
 
+    /// The notifications in the message.
     pub fn notifies(&self) -> impl Iterator<Item = &NotifyPayload> {
         self.payloads.iter().filter_map(|p| match p {
             Payload::Notify(n) => Some(n),
@@ -100,6 +113,7 @@ impl Ikev2Message {
         })
     }
 
+    /// The first notification of the given type.
     pub fn find_notify(&self, notify_type: NotifyType) -> Option<&NotifyPayload> {
         self.notifies().find(|n| n.notify_type == notify_type)
     }
@@ -120,13 +134,14 @@ impl CheckInformational for Ikev2Message {
     /// INVALID_KE_PAYLOAD — by retrying rather than failing. A request carrying
     /// one, such as INVALID_SPI, still needs an answer, or the peer retransmits
     /// it until it gives up on the SA.
-    fn check_informational(&self) -> anyhow::Result<()> {
+    fn check_informational(&self) -> Result<()> {
         if self.exchange_type != ExchangeType::Informational || !self.is_response() {
             return Ok(());
         }
 
         match self.error_notify() {
-            Some(notify_type) => anyhow::bail!("IKEv2 notify error {:?}", notify_type),
+            Some(notify_type) => Err(ExchangeRejected::new(self, notify_type))
+                .with_context(|| format!("IKEv2 notify error {notify_type:?}")),
             None => Ok(()),
         }
     }
@@ -149,7 +164,7 @@ mod tests {
         data
     }
 
-    fn validate(data: Vec<u8>) -> anyhow::Result<()> {
+    fn validate(data: Vec<u8>) -> Result<()> {
         Ikev2Message::validate(&with_length(data))
     }
 

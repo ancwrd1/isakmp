@@ -1,3 +1,5 @@
+//! 128-bit keys as English words (RFC 1751), which Check Point shows fingerprints in.
+
 #[inline]
 pub fn bin2num(v: &[u8]) -> u16 {
     v.iter().fold(0, |sum, v| sum * 2 + (*v as u16 - 48))

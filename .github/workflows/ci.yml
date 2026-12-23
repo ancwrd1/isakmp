@@ -19,9 +19,16 @@ jobs:
       - name: Formatting
         run: cargo fmt --check
       - name: Clippy
-        run: cargo clippy --target ${{ matrix.target }} --workspace --examples --tests -- -D warnings
+        run: cargo clippy --target ${{ matrix.target }} --workspace --examples --tests --features ikev1,tcpt -- -D warnings
       - name: Tests
-        run: cargo test --target ${{ matrix.target }} --workspace --examples --tests
+        run: cargo test --target ${{ matrix.target }} --workspace --examples --tests --features ikev1,tcpt
+      - name: Documentation
+        run: |
+          cargo doc --target ${{ matrix.target }} --no-deps
+          cargo doc --target ${{ matrix.target }} --no-deps --features ikev1,tcpt
+          cargo test --target ${{ matrix.target }} --doc
+        env:
+          RUSTDOCFLAGS: -D warnings
       - name: PKCS#11 tests
         run: |
           sudo apt-get update
@@ -53,3 +60,79 @@ jobs:
         run: tests/strongswan/run.sh
         env:
           ENGINE: docker
+
+  other-systems:
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v2
+        with:
+          persist-credentials: false
+      - name: Configure Rust compiler
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup component add clippy
+      # there is no OpenSSL to link to on either
+      - name: Clippy
+        run: cargo clippy --workspace --examples --tests --features ikev1,tcpt,vendored-openssl -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --examples --tests --features ikev1,tcpt,vendored-openssl
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+
+  # every feature alone, none, and the default ones
+  features:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v2
+        with:
+          persist-credentials: false
+      - name: Configure Rust compiler
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup component add clippy
+      - name: Clippy
+        run: cargo clippy --no-default-features --features "${{ matrix.feature }}" --lib --examples --tests -- -D warnings
+      - name: Tests
+        run: cargo test --no-default-features --features "${{ matrix.feature }}" --lib --tests
+
+    strategy:
+      fail-fast: false
+      matrix:
+        feature: ["", esp, ikev1, pkcs11, platform-verifier, tcpt, default]
+
+  minimum-rust-version:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v2
+        with:
+          persist-credentials: false
+      - name: Check
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install "$version" --profile minimal
+          cargo "+$version" check --features ikev1,tcpt
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v2
+        with:
+          persist-credentials: false
+      - name: Configure Rust compiler
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install --locked cargo-fuzz
+      - name: Fuzz
+        run: |
+          for target in ikev1 ikev2 esp eap; do
+            cargo +nightly fuzz run "$target" -- -max_total_time=30
+          done

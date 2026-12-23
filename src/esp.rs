@@ -1,3 +1,5 @@
+//! ESP in user space (RFC 4303), in tunnel mode over IPv4: AES-CBC or 3DES with an HMAC, and AES-GCM (RFC 4106).
+
 use std::{
     collections::HashMap,
     net::Ipv4Addr,
@@ -8,15 +10,12 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Context;
 use bytes::Bytes;
 use openssl::{
     pkey::PKey,
     sign::Signer,
     symm::{Cipher, Crypter, Mode},
 };
-use pnet_macros::Packet;
-use pnet_macros_support::types::u32be;
 use pnet_packet::{
     MutablePacket, Packet,
     ip::IpNextHeaderProtocols,
@@ -25,21 +24,32 @@ use pnet_packet::{
 };
 use tokio::time::Instant;
 
-use crate::model::EspCryptMaterial;
+use packet::{EspPacket, MutableEspPacket};
 
-#[derive(Packet)]
-#[allow(unused)]
-pub struct Esp {
-    spi: u32be,
-    seq: u32be,
-    #[payload]
-    payload: Vec<u8>,
+use crate::{
+    error::{Context, Result},
+    model::EspCryptMaterial,
+};
+
+/// The macro makes the packet types public and undocumented, so they stay in here.
+mod packet {
+    use pnet_macros::Packet;
+    use pnet_macros_support::types::u32be;
+
+    #[derive(Packet)]
+    #[allow(unused)]
+    pub struct Esp {
+        spi: u32be,
+        seq: u32be,
+        #[payload]
+        payload: Vec<u8>,
+    }
 }
 
 /// Cipher for a CBC + HMAC SA, which carries its integrity key separately.
-fn cbc_cipher(params: &EspCryptMaterial) -> anyhow::Result<Cipher> {
+fn cbc_cipher(params: &EspCryptMaterial) -> Result<Cipher> {
     if params.cipher.is_aead() {
-        anyhow::bail!("{:?} is an AEAD cipher, not a CBC one", params.cipher);
+        bail!("{:?} is an AEAD cipher, not a CBC one", params.cipher);
     }
     check_key_len(params)?;
 
@@ -49,9 +59,9 @@ fn cbc_cipher(params: &EspCryptMaterial) -> anyhow::Result<Cipher> {
 /// Cipher, key and salt for an AEAD SA. RFC 4106 §3 draws four octets of keying
 /// material beyond the key proper: the salt, which never appears on the wire
 /// and prefixes the explicit IV to form the nonce.
-fn aead_cipher(params: &EspCryptMaterial) -> anyhow::Result<(Cipher, &[u8], &[u8])> {
+fn aead_cipher(params: &EspCryptMaterial) -> Result<(Cipher, &[u8], &[u8])> {
     if !params.cipher.is_aead() {
-        anyhow::bail!("{:?} is not an AEAD cipher", params.cipher);
+        bail!("{:?} is not an AEAD cipher", params.cipher);
     }
     check_key_len(params)?;
 
@@ -60,10 +70,10 @@ fn aead_cipher(params: &EspCryptMaterial) -> anyhow::Result<(Cipher, &[u8], &[u8
     Ok((params.cipher.into(), key, salt))
 }
 
-fn check_key_len(params: &EspCryptMaterial) -> anyhow::Result<()> {
+fn check_key_len(params: &EspCryptMaterial) -> Result<()> {
     let expected = params.cipher.key_material_len();
     if params.sk_e.len() != expected {
-        anyhow::bail!(
+        bail!(
             "ESP key is {} bytes, {:?} expects {}",
             params.sk_e.len(),
             params.cipher,
@@ -98,26 +108,29 @@ fn add_trailer(data: &[u8], block_size: usize) -> Vec<u8> {
     plain
 }
 
-fn strip_trailer(mut data: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn strip_trailer(mut data: Vec<u8>) -> Result<Vec<u8>> {
     if data.len() < 2 {
-        anyhow::bail!("ESP plaintext too short");
+        bail!("ESP plaintext too short");
     }
     let next_header = data[data.len() - 1];
     if next_header != 4 {
-        anyhow::bail!("Invalid next header, should be IPIP");
+        bail!("Invalid next header, should be IPIP");
     }
     let pad_len = data[data.len() - 2] as usize;
     if data.len() < pad_len + 2 {
-        anyhow::bail!("Invalid ESP pad length");
+        bail!("Invalid ESP pad length");
     }
     data.truncate(data.len() - pad_len - 2);
 
     Ok(data)
 }
 
+/// What [`EspCodec`] puts around an ESP packet.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum EspEncapType {
+    /// Nothing: the caller sends ESP packets as they are, as over TCPT or a UDP socket of its own.
     None,
+    /// A UDP header on port 4500 and an IPv4 header, for a raw socket (RFC 3948).
     Udp,
 }
 
@@ -138,24 +151,24 @@ impl ReplayWindow {
         ((seq / 64) as usize % REPLAY_WINDOW_WORDS, 1 << (seq % 64))
     }
 
-    fn check(&self, seq: u32) -> anyhow::Result<()> {
+    fn check(&self, seq: u32) -> Result<()> {
         // the first packet of an SA is number 1
-        anyhow::ensure!(seq != 0, "ESP packet with sequence number 0");
+        ensure!(seq != 0, "ESP packet with sequence number 0");
         if seq > self.newest {
             return Ok(());
         }
-        anyhow::ensure!(
+        ensure!(
             self.newest - seq < REPLAY_WINDOW,
             "ESP packet {seq} is too old, the newest is {}",
             self.newest
         );
         let (word, bit) = Self::bit(seq);
-        anyhow::ensure!(self.seen[word] & bit == 0, "Replayed ESP packet {seq}");
+        ensure!(self.seen[word] & bit == 0, "Replayed ESP packet {seq}");
         Ok(())
     }
 
     /// Records an authenticated packet, unless another with its number got here first.
-    fn accept(&mut self, seq: u32) -> anyhow::Result<()> {
+    fn accept(&mut self, seq: u32) -> Result<()> {
         self.check(seq)?;
         if seq > self.newest {
             if seq - self.newest >= REPLAY_WINDOW {
@@ -180,6 +193,14 @@ struct EspSa {
     replay: Mutex<ReplayWindow>,
 }
 
+/// Encrypts and decrypts IP packets with the keys of a child SA.
+///
+/// One codec can serve both directions: [`encode`](Self::encode) uses the SA installed last, and
+/// [`decode`](Self::decode) finds its own by the SPI in the packet. Two codecs, one for [`esp_out`] and one for
+/// [`esp_in`], keep them apart.
+///
+/// [`esp_out`]: crate::session::IsakmpSession::esp_out
+/// [`esp_in`]: crate::session::IsakmpSession::esp_in
 pub struct EspCodec {
     params: HashMap<u32, EspSa>,
     src: Ipv4Addr,
@@ -192,6 +213,8 @@ pub struct EspCodec {
 }
 
 impl EspCodec {
+    /// A codec without keys. The addresses are those of the outer IPv4 header, and are used with
+    /// [`EspEncapType::Udp`] only.
     pub fn new(src: Ipv4Addr, dst: Ipv4Addr, encap_type: EspEncapType) -> Self {
         Self {
             params: HashMap::new(),
@@ -210,11 +233,14 @@ impl EspCodec {
         self.replay_protection = enabled;
     }
 
+    /// Installs an SA next to the ones there are, and drops those installed more than `ttl` ago. After a rekey the
+    /// peer may still send on the old one for a while.
     pub fn add_params(&mut self, spi: u32, params: Arc<EspCryptMaterial>, ttl: Duration) {
         self.params.retain(|_, sa| sa.installed + ttl > Instant::now());
         self.install(spi, params);
     }
 
+    /// Installs an SA in place of all others.
     pub fn set_params(&mut self, spi: u32, params: Arc<EspCryptMaterial>) {
         self.params.retain(|installed, _| *installed == spi);
         self.install(spi, params);
@@ -244,31 +270,34 @@ impl EspCodec {
         }
     }
 
-    fn current_outbound(&self) -> anyhow::Result<(u32, &Arc<EspCryptMaterial>)> {
+    fn current_outbound(&self) -> Result<(u32, &Arc<EspCryptMaterial>)> {
         let spi = self.out_spi.context("No ESP parameters")?;
         let sa = self.params.get(&spi).context("No ESP parameters")?;
         Ok((spi, &sa.params))
     }
 
-    pub fn decode(&self, data: &[u8]) -> anyhow::Result<Bytes> {
+    /// Decrypts a received packet and returns the IP packet inside. Fails for one that is not authentic, that is not
+    /// for an installed SA or that is a replay.
+    pub fn decode(&self, data: &[u8]) -> Result<Bytes> {
         match self.encap_type {
             EspEncapType::None => self.decode_from_esp(data),
             EspEncapType::Udp => self.decode_from_ip_udp(data),
         }
     }
 
-    pub fn encode(&self, data: &[u8]) -> anyhow::Result<Bytes> {
+    /// Encrypts an IP packet for sending on the SA installed last.
+    pub fn encode(&self, data: &[u8]) -> Result<Bytes> {
         match self.encap_type {
             EspEncapType::None => self.encode_to_esp(data),
             EspEncapType::Udp => self.encode_to_ip_udp(data),
         }
     }
 
-    fn decode_from_ip_udp(&self, data: &[u8]) -> anyhow::Result<Bytes> {
+    fn decode_from_ip_udp(&self, data: &[u8]) -> Result<Bytes> {
         let ipv4 = Ipv4Packet::new(data).context("Invalid IPv4 packet")?;
 
         if ipv4.get_source() != self.src || ipv4.get_destination() != self.dst {
-            anyhow::bail!(
+            bail!(
                 "Unexpected IP addresses: {} -> {}",
                 ipv4.get_source(),
                 ipv4.get_destination()
@@ -279,7 +308,7 @@ impl EspCodec {
         let packet_checksum = ipv4.get_checksum();
 
         if packet_checksum != actual_checksum {
-            anyhow::bail!(
+            bail!(
                 "Invalid IPv4 checksum: actual: {:x}, received: {:x}",
                 actual_checksum,
                 packet_checksum
@@ -291,7 +320,7 @@ impl EspCodec {
         self.decode_from_esp(udp.payload())
     }
 
-    fn decode_from_esp(&self, data: &[u8]) -> anyhow::Result<Bytes> {
+    fn decode_from_esp(&self, data: &[u8]) -> Result<Bytes> {
         let esp = EspPacket::new(data).context("Invalid ESP packet")?;
 
         let spi = esp.get_spi();
@@ -316,7 +345,7 @@ impl EspCodec {
     /// ICV` either way. The AEAD tag covers both the ciphertext and the header
     /// it is fed as AAD, while CBC + HMAC has the ICV computed separately over
     /// everything that precedes it.
-    fn open(&self, params: &EspCryptMaterial, spi: u32, seq: u32, payload: &[u8]) -> anyhow::Result<Vec<u8>> {
+    fn open(&self, params: &EspCryptMaterial, spi: u32, seq: u32, payload: &[u8]) -> Result<Vec<u8>> {
         let aad = aad(spi, seq);
 
         if params.cipher.is_aead() {
@@ -325,7 +354,7 @@ impl EspCodec {
 
         let icv_len = params.icv_len();
         if payload.len() < icv_len {
-            anyhow::bail!("ESP payload shorter than ICV");
+            bail!("ESP payload shorter than ICV");
         }
         let (data, auth) = payload.split_at(payload.len() - icv_len);
 
@@ -337,7 +366,7 @@ impl EspCodec {
     /// Encrypt one payload and bind it to the next sequence number, which the
     /// ICV covers and, for AEAD, the nonce is derived from. Returns that
     /// sequence number together with the ESP payload.
-    fn seal(&self, params: &EspCryptMaterial, spi: u32, data: &[u8]) -> anyhow::Result<(u32, Vec<u8>)> {
+    fn seal(&self, params: &EspCryptMaterial, spi: u32, data: &[u8]) -> Result<(u32, Vec<u8>)> {
         let seq = self.seq_counter.fetch_add(1, Ordering::SeqCst);
         // RFC 4303 §3.3.3
         let seq = u32::try_from(seq).context("The ESP sequence numbers are used up, the child SA needs a rekey")?;
@@ -355,7 +384,7 @@ impl EspCodec {
         Ok((seq, payload))
     }
 
-    fn encode_to_ip_udp(&self, data: &[u8]) -> anyhow::Result<Bytes> {
+    fn encode_to_ip_udp(&self, data: &[u8]) -> Result<Bytes> {
         let (spi, params) = self.current_outbound()?;
 
         let (next_seq, data) = self.seal(params, spi, data)?;
@@ -395,7 +424,7 @@ impl EspCodec {
         Ok(buffer.into())
     }
 
-    fn encode_to_esp(&self, data: &[u8]) -> anyhow::Result<Bytes> {
+    fn encode_to_esp(&self, data: &[u8]) -> Result<Bytes> {
         let (spi, params) = self.current_outbound()?;
 
         let (next_seq, data) = self.seal(params, spi, data)?;
@@ -410,7 +439,7 @@ impl EspCodec {
         Ok(buffer.into())
     }
 
-    fn encrypt(&self, params: &EspCryptMaterial, data: &[u8]) -> anyhow::Result<Vec<u8>> {
+    fn encrypt(&self, params: &EspCryptMaterial, data: &[u8]) -> Result<Vec<u8>> {
         let cipher = cbc_cipher(params)?;
 
         let mut iv = vec![0u8; cipher.iv_len().unwrap_or_default()];
@@ -438,7 +467,7 @@ impl EspCodec {
     /// (§3.1), so the sequence number the packet already carries serves as the
     /// counter — the keys are freshly derived for every SA, and the counter is
     /// reset alongside them.
-    fn encrypt_aead(&self, params: &EspCryptMaterial, seq: u32, data: &[u8], aad: &[u8]) -> anyhow::Result<Vec<u8>> {
+    fn encrypt_aead(&self, params: &EspCryptMaterial, seq: u32, data: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
         let (cipher, key, salt) = aead_cipher(params)?;
 
         let iv = (seq as u64).to_be_bytes();
@@ -465,14 +494,14 @@ impl EspCodec {
         Ok(out)
     }
 
-    fn decrypt_aead(&self, params: &EspCryptMaterial, data: &[u8], aad: &[u8]) -> anyhow::Result<Vec<u8>> {
+    fn decrypt_aead(&self, params: &EspCryptMaterial, data: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
         let (cipher, key, salt) = aead_cipher(params)?;
 
         let iv_len = params.cipher.iv_len();
         let icv_len = params.cipher.icv_len();
 
         if data.len() < iv_len + icv_len {
-            anyhow::bail!("ESP payload shorter than IV and ICV");
+            bail!("ESP payload shorter than IV and ICV");
         }
 
         let (data, icv) = data.split_at(data.len() - icv_len);
@@ -496,7 +525,7 @@ impl EspCodec {
         strip_trailer(out)
     }
 
-    fn authenticate(&self, params: &EspCryptMaterial, parts: &[&[u8]]) -> anyhow::Result<Vec<u8>> {
+    fn authenticate(&self, params: &EspCryptMaterial, parts: &[&[u8]]) -> Result<Vec<u8>> {
         let auth = params.auth.context("ESP SA has no integrity algorithm")?;
 
         let key = PKey::hmac(&params.sk_a)?;
@@ -512,22 +541,22 @@ impl EspCodec {
         Ok(hmac)
     }
 
-    fn verify(&self, params: &EspCryptMaterial, parts: &[&[u8]], auth: &[u8]) -> anyhow::Result<()> {
+    fn verify(&self, params: &EspCryptMaterial, parts: &[&[u8]], auth: &[u8]) -> Result<()> {
         let hmac = self.authenticate(params, parts)?;
 
         if openssl::memcmp::eq(&hmac, auth) {
             Ok(())
         } else {
-            Err(anyhow::anyhow!("Invalid packet signature"))
+            Err(err!("Invalid packet signature"))
         }
     }
 
-    fn decrypt(&self, params: &EspCryptMaterial, data: &[u8]) -> anyhow::Result<Vec<u8>> {
+    fn decrypt(&self, params: &EspCryptMaterial, data: &[u8]) -> Result<Vec<u8>> {
         let cipher = cbc_cipher(params)?;
         let iv_len = cipher.iv_len().unwrap_or_default();
 
         if data.len() < iv_len + cipher.block_size() {
-            anyhow::bail!("ESP ciphertext too short");
+            bail!("ESP ciphertext too short");
         }
 
         let mut out = vec![0u8; data.len() - iv_len + cipher.block_size()];

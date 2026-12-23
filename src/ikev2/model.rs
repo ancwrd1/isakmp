@@ -4,6 +4,7 @@ use bitflags::bitflags;
 
 use crate::{
     crypto::{CipherType, DigestType, GroupType},
+    error::Result,
     model::{EspAuthentication, registry},
 };
 
@@ -57,7 +58,7 @@ registry! {
 
 bitflags! {
     /// Header flags, RFC 7296 §3.1. The bit positions have no relation to the
-    /// IKEv1 flags in [`crate::ikev1::model::IsakmpFlags`].
+    /// IKEv1 flags in `ikev1::model::IsakmpFlags`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct Flags: u8 {
         /// Sent by the original initiator of the IKE SA.
@@ -108,7 +109,7 @@ registry! {
 
 impl EncryptionAlgorithm {
     /// Resolve to a concrete cipher, given the negotiated key length.
-    pub fn to_cipher_type(self, key_len: usize) -> anyhow::Result<CipherType> {
+    pub fn to_cipher_type(self, key_len: usize) -> Result<CipherType> {
         CipherType::new_for_ikev2(self.into(), key_len)
     }
 
@@ -137,14 +138,15 @@ registry! {
 }
 
 impl PseudoRandomFunction {
-    pub fn to_digest_type(self) -> anyhow::Result<DigestType> {
+    /// The digest whose HMAC this PRF is. Fails for one that is not supported.
+    pub fn to_digest_type(self) -> Result<DigestType> {
         match self {
             Self::HmacMd5 => Ok(DigestType::Md5),
             Self::HmacSha1 => Ok(DigestType::Sha1),
             Self::HmacSha256 => Ok(DigestType::Sha256),
             Self::HmacSha384 => Ok(DigestType::Sha384),
             Self::HmacSha512 => Ok(DigestType::Sha512),
-            other => anyhow::bail!("Unsupported PRF: {:?}", other),
+            other => bail!("Unsupported PRF: {:?}", other),
         }
     }
 }
@@ -167,21 +169,22 @@ registry! {
 }
 
 impl IntegrityAlgorithm {
-    pub fn to_digest_type(self) -> anyhow::Result<DigestType> {
+    /// The digest whose HMAC this algorithm is. Fails for one that is not supported.
+    pub fn to_digest_type(self) -> Result<DigestType> {
         match self {
             Self::HmacMd5_96 | Self::HmacMd5_128 => Ok(DigestType::Md5),
             Self::HmacSha1_96 | Self::HmacSha1_160 => Ok(DigestType::Sha1),
             Self::HmacSha256_128 => Ok(DigestType::Sha256),
             Self::HmacSha384_192 => Ok(DigestType::Sha384),
             Self::HmacSha512_256 => Ok(DigestType::Sha512),
-            other => anyhow::bail!("Unsupported integrity algorithm: {:?}", other),
+            other => bail!("Unsupported integrity algorithm: {:?}", other),
         }
     }
 
     /// Resolve to the crypto-layer algorithm, for
     /// [`crate::model::EspCryptMaterial`]. `None` for `INTEG_NONE`, which is
     /// what an AEAD child SA negotiates.
-    pub fn to_authentication(self) -> anyhow::Result<Option<EspAuthentication>> {
+    pub fn to_authentication(self) -> Result<Option<EspAuthentication>> {
         match self {
             Self::None => Ok(None),
             _ => Ok(Some(EspAuthentication {
@@ -192,7 +195,7 @@ impl IntegrityAlgorithm {
     }
 
     /// Checksum length on the wire, which is not always half the digest size.
-    pub fn checksum_len(self) -> anyhow::Result<usize> {
+    pub fn checksum_len(self) -> Result<usize> {
         match self {
             Self::None => Ok(0),
             Self::HmacMd5_96 | Self::HmacSha1_96 | Self::AesXCbc96 | Self::AesCmac96 => Ok(12),
@@ -201,7 +204,7 @@ impl IntegrityAlgorithm {
             Self::HmacSha256_128 => Ok(16),
             Self::HmacSha384_192 => Ok(24),
             Self::HmacSha512_256 => Ok(32),
-            other => anyhow::bail!("Unsupported integrity algorithm: {:?}", other),
+            other => bail!("Unsupported integrity algorithm: {:?}", other),
         }
     }
 }
@@ -224,7 +227,8 @@ registry! {
 }
 
 impl DhGroup {
-    pub fn to_group_type(self) -> anyhow::Result<GroupType> {
+    /// The group for the key exchange. Fails for one that is not supported.
+    pub fn to_group_type(self) -> Result<GroupType> {
         GroupType::from_group_id(self.into())
     }
 }
@@ -245,18 +249,23 @@ registry! {
 
 /// The transforms a responder selected out of our IKE_SA_INIT proposal, with
 /// the SPIs of the IKE SA they key. The IKEv2 counterpart of
-/// [`crate::ikev1::model::SaProposal`], which carries an IKEv1 attribute set
+/// `ikev1::model::SaProposal`, which carries an IKEv1 attribute set
 /// instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ikev2SaProposal {
+    /// The initiator's SPI.
     pub initiator_spi: u64,
+    /// The responder's SPI.
     pub responder_spi: u64,
+    /// The cipher.
     pub encryption: EncryptionAlgorithm,
     /// Cipher key length in bytes, from the transform's Key Length attribute.
     pub key_len: usize,
+    /// The pseudorandom function.
     pub prf: PseudoRandomFunction,
     /// `None` when the encryption transform is AEAD, which carries its own.
     pub integrity: IntegrityAlgorithm,
+    /// The Diffie-Hellman group.
     pub dh_group: DhGroup,
 }
 
@@ -296,8 +305,11 @@ pub struct Ikev2EspProposal {
     pub spi_i: u32,
     /// SPI from SAr2, which we send to.
     pub spi_r: u32,
+    /// The cipher.
     pub encryption: EncryptionAlgorithm,
+    /// The key length of the cipher in bytes.
     pub key_len: usize,
+    /// The integrity algorithm, `None` when the cipher is AEAD.
     pub integrity: IntegrityAlgorithm,
 }
 
@@ -382,6 +394,7 @@ registry! {
 }
 
 impl NotifyType {
+    /// Whether this reports an error rather than a status.
     pub fn is_error(&self) -> bool {
         u16::from(*self) < NOTIFY_STATUS_BASE
     }
@@ -581,6 +594,7 @@ mod tests {
     /// The two versions number ESP integrity algorithms differently, which is
     /// why [`crate::model::EspCryptMaterial`] stores resolved crypto types
     /// rather than a raw transform ID.
+    #[cfg(feature = "ikev1")]
     #[test]
     fn test_esp_integrity_numbering_differs_from_ikev1() {
         use crate::ikev1::model::EspAuthAlgorithm;

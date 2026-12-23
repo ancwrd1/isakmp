@@ -1,0 +1,43 @@
+[package]
+name = "isakmp-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+isakmp = { path = "..", default-features = false, features = ["esp", "ikev1"] }
+
+# not part of the crate's own build
+[workspace]
+
+[[bin]]
+name = "ikev1"
+path = "fuzz_targets/ikev1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ikev2"
+path = "fuzz_targets/ikev2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "esp"
+path = "fuzz_targets/esp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "eap"
+path = "fuzz_targets/eap.rs"
+test = false
+doc = false
+bench = false

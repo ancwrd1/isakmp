@@ -3,13 +3,13 @@
 
 use std::{collections::BTreeMap, io::Cursor, sync::Arc};
 
-use anyhow::Context;
 use byteorder::{BigEndian, ReadBytesExt};
 use bytes::{BufMut, Bytes, BytesMut};
 use tracing::{debug, trace};
 
 use crate::{
     crypto::Crypto,
+    error::{Context, Error, Result},
     ikev2::{
         message::Ikev2Message,
         model::{ExchangeType, Flags, IntegrityAlgorithm, PayloadType},
@@ -20,12 +20,16 @@ use crate::{
     payload::PAYLOAD_HEADER_LEN,
 };
 
-#[derive(Debug, Clone, Default)]
+/// The keys that protect one direction of an IKE SA.
+#[derive(Clone, Default)]
 pub struct DirectionalKeys {
+    /// The encryption key, with the salt of an AEAD cipher at its end.
     pub sk_e: Bytes,
+    /// The integrity key, empty with an AEAD cipher.
     pub sk_a: Bytes,
 }
 
+/// Seals and opens the SK payloads of an IKE SA.
 pub struct Ikev2Crypt {
     crypto: Arc<Crypto>,
     checksum_len: usize,
@@ -34,22 +38,24 @@ pub struct Ikev2Crypt {
 }
 
 impl Ikev2Crypt {
+    /// Checks that the keys are as long as the algorithms want, and that exactly one of cipher and integrity
+    /// algorithm authenticates.
     pub fn new(
         crypto: impl Into<Arc<Crypto>>,
         integrity: IntegrityAlgorithm,
         outbound: DirectionalKeys,
         inbound: DirectionalKeys,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self> {
         let crypto = crypto.into();
         let checksum_len = integrity.checksum_len()?;
 
         if crypto.is_aead() {
             if integrity != IntegrityAlgorithm::None {
-                anyhow::bail!("AEAD cipher must be negotiated with INTEG_NONE, got {integrity:?}");
+                bail!("AEAD cipher must be negotiated with INTEG_NONE, got {integrity:?}");
             }
         } else {
             if checksum_len != crypto.integrity_len() {
-                anyhow::bail!(
+                bail!(
                     "Integrity transform {integrity:?} wants a {checksum_len}-byte checksum, \
                      {:?} produces {}",
                     crypto.digest_type(),
@@ -57,17 +63,17 @@ impl Ikev2Crypt {
                 );
             }
             if checksum_len == 0 {
-                anyhow::bail!("A non-AEAD cipher requires an integrity transform");
+                bail!("A non-AEAD cipher requires an integrity transform");
             }
         }
 
         let sk_e_len = crypto.key_material_len();
         for (name, keys) in [("outbound", &outbound), ("inbound", &inbound)] {
             if keys.sk_e.len() != sk_e_len {
-                anyhow::bail!("{name} SK_e is {} bytes, expected {}", keys.sk_e.len(), sk_e_len);
+                bail!("{name} SK_e is {} bytes, expected {}", keys.sk_e.len(), sk_e_len);
             }
             if keys.sk_a.len() != crypto.hash_len() * usize::from(checksum_len != 0) {
-                anyhow::bail!(
+                bail!(
                     "{name} SK_a is {} bytes, expected {}",
                     keys.sk_a.len(),
                     crypto.hash_len() * usize::from(checksum_len != 0)
@@ -83,6 +89,7 @@ impl Ikev2Crypt {
         })
     }
 
+    /// The algorithms.
     pub fn crypto(&self) -> &Crypto {
         &self.crypto
     }
@@ -113,7 +120,7 @@ fn pad(plaintext: &[u8], block_size: usize) -> Bytes {
     buf.freeze()
 }
 
-fn unpad(plaintext: &[u8]) -> anyhow::Result<Bytes> {
+fn unpad(plaintext: &[u8]) -> Result<Bytes> {
     let (&pad_len, rest) = plaintext.split_last().context("Empty SK plaintext")?;
 
     rest.len()
@@ -166,6 +173,7 @@ struct Reassembly {
     fragments: BTreeMap<u16, Bytes>,
 }
 
+/// Encodes and decodes IKEv2 messages, with SK or SKF payloads once there are keys.
 pub struct Ikev2Codec {
     source: CryptSource,
     fragmentation: bool,
@@ -190,6 +198,7 @@ impl Ikev2Codec {
         }
     }
 
+    /// A codec with fixed keys.
     pub fn with_crypt(crypt: Ikev2Crypt) -> Self {
         Self {
             source: CryptSource::Fixed(Some(Arc::new(crypt))),
@@ -207,6 +216,7 @@ impl Ikev2Codec {
         }
     }
 
+    /// Uses these keys from now on.
     pub fn set_crypt(&mut self, crypt: Ikev2Crypt) {
         self.source = CryptSource::Fixed(Some(Arc::new(crypt)));
     }
@@ -232,29 +242,24 @@ impl Ikev2Codec {
         buf.freeze()
     }
 
-    fn encode_encrypted(&self, message: &Ikev2Message, crypt: &Ikev2Crypt) -> anyhow::Result<Bytes> {
+    fn encode_encrypted(&self, message: &Ikev2Message, crypt: &Ikev2Crypt) -> Result<Bytes> {
         let inner = Payload::write_all(&message.payloads);
         Self::seal(message, crypt, message.next_payload(0), None, &inner)
     }
 
     /// Splits the protected payload chain over SKF payloads (RFC 7383 §2.5) so that no message is longer
     /// than `max_len`. Each fragment is padded, encrypted and integrity-protected on its own (§2.5.3).
-    fn encode_fragments(
-        &self,
-        message: &Ikev2Message,
-        crypt: &Ikev2Crypt,
-        max_len: usize,
-    ) -> anyhow::Result<Vec<Bytes>> {
+    fn encode_fragments(&self, message: &Ikev2Message, crypt: &Ikev2Crypt, max_len: usize) -> Result<Vec<Bytes>> {
         let inner = Payload::write_all(&message.payloads);
         let block_size = crypt.crypto.block_size();
 
         // a chunk plus at least the Pad Length octet, rounded up to the block size, has to fit
         let room = max_len.saturating_sub(ISAKMP_HEADER_LEN + SKF_HEADER_LEN + crypt.overhead());
         let chunk_len = (room / block_size * block_size).saturating_sub(1);
-        anyhow::ensure!(chunk_len > 0, "No room for an IKE fragment in {max_len} bytes");
+        ensure!(chunk_len > 0, "No room for an IKE fragment in {max_len} bytes");
 
         let total = inner.len().div_ceil(chunk_len);
-        anyhow::ensure!(
+        ensure!(
             total <= MAX_FRAGMENTS,
             "IKE message of {} bytes needs {total} fragments",
             inner.len()
@@ -295,7 +300,7 @@ impl Ikev2Codec {
         next_payload: PayloadType,
         fragment: Option<(u16, u16)>,
         inner: &[u8],
-    ) -> anyhow::Result<Bytes> {
+    ) -> Result<Bytes> {
         let plaintext = pad(inner, crypt.crypto.block_size());
 
         let (payload_type, payload_header_len) = match fragment {
@@ -347,7 +352,7 @@ impl Ikev2Codec {
     /// Verifies and decrypts the SK or SKF payload that ends `data`, whose generic header starts at
     /// `header_offset` and, with the SKF fragment fields, is `header_len` bytes long. Returns the
     /// unpadded plaintext.
-    fn open(crypt: &Ikev2Crypt, data: &[u8], header_offset: usize, header_len: usize) -> anyhow::Result<Bytes> {
+    fn open(crypt: &Ikev2Crypt, data: &[u8], header_offset: usize, header_len: usize) -> Result<Bytes> {
         let sk_end = data.len();
         let sk_body = data
             .get(header_offset + header_len..sk_end)
@@ -384,7 +389,7 @@ impl Ikev2Codec {
             let expected = crypt.crypto.integrity(&crypt.inbound.sk_a, [&data[..checksum_at]])?;
 
             if !openssl::memcmp::eq(&expected, &data[checksum_at..sk_end]) {
-                anyhow::bail!("SK payload integrity check failed");
+                bail!("SK payload integrity check failed");
             }
 
             crypt.crypto.decrypt(&crypt.inbound.sk_e, ciphertext, iv)?
@@ -413,9 +418,9 @@ impl Ikev2Codec {
         data: &[u8],
         message_id: u32,
         response: bool,
-    ) -> anyhow::Result<Option<Vec<Payload>>> {
+    ) -> Result<Option<Vec<Payload>>> {
         let header = &data[ISAKMP_HEADER_LEN..];
-        anyhow::ensure!(
+        ensure!(
             u16::from_be_bytes([header[2], header[3]]) as usize >= SKF_HEADER_LEN,
             "SKF payload shorter than its header"
         );
@@ -493,7 +498,7 @@ impl Ikev2Codec {
 }
 
 impl IsakmpMessageCodec<Ikev2Message> for Ikev2Codec {
-    fn encode_datagrams(&mut self, message: &Ikev2Message, max_len: usize) -> anyhow::Result<Vec<Bytes>> {
+    fn encode_datagrams(&mut self, message: &Ikev2Message, max_len: usize) -> Result<Vec<Bytes>> {
         let encoded = self.encode(message)?;
 
         // RFC 7383 §2.5.1: only a protected message too large for a datagram is fragmented
@@ -509,7 +514,7 @@ impl IsakmpMessageCodec<Ikev2Message> for Ikev2Codec {
         }
     }
 
-    fn encode(&mut self, message: &Ikev2Message) -> anyhow::Result<Bytes> {
+    fn encode(&mut self, message: &Ikev2Message) -> Result<Bytes> {
         // IKE_SA_INIT is the only exchange that travels unprotected
         let encoded = match self.source.crypt(message.initiator_spi, message.responder_spi) {
             Some(crypt) if message.exchange_type != ExchangeType::IkeSaInit => {
@@ -531,7 +536,14 @@ impl IsakmpMessageCodec<Ikev2Message> for Ikev2Codec {
         Ok(encoded)
     }
 
-    fn decode(&mut self, data: &[u8]) -> anyhow::Result<Option<Ikev2Message>> {
+    fn decode(&mut self, data: &[u8]) -> Result<Option<Ikev2Message>> {
+        self.decode_message(data).map_err(Error::while_parsing)
+    }
+}
+
+impl Ikev2Codec {
+    /// `None` for a message that is not for this session, or a fragment of one that is not complete.
+    fn decode_message(&mut self, data: &[u8]) -> Result<Option<Ikev2Message>> {
         if let Err(e) = Ikev2Message::validate(data) {
             debug!("Discarding invalid IKEv2 message: {}", e);
             return Ok(None);

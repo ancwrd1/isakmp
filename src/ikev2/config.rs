@@ -2,16 +2,18 @@
 
 use std::{net::Ipv4Addr, time::Duration};
 
-use anyhow::Context;
 use bytes::Bytes;
 
-use crate::ikev2::{
-    model::{
-        ConfigurationAttributeType, ConfigurationType, DhGroup, EncryptionAlgorithm, ExtendedSequenceNumbers,
-        Ikev2EspProposal, IntegrityAlgorithm, NotifyType, ProtocolId, PseudoRandomFunction, SignatureHashAlgorithm,
-    },
-    payload::{
-        ConfigurationAttribute, ConfigurationPayload, IdentificationPayload, Proposal, TrafficSelector, Transform,
+use crate::{
+    error::{Context, ErrorKind, Result},
+    ikev2::{
+        model::{
+            ConfigurationAttributeType, ConfigurationType, DhGroup, EncryptionAlgorithm, ExtendedSequenceNumbers,
+            Ikev2EspProposal, IntegrityAlgorithm, NotifyType, ProtocolId, PseudoRandomFunction, SignatureHashAlgorithm,
+        },
+        payload::{
+            ConfigurationAttribute, ConfigurationPayload, IdentificationPayload, Proposal, TrafficSelector, Transform,
+        },
     },
 };
 
@@ -24,7 +26,9 @@ pub type EncryptionOffer = (EncryptionAlgorithm, Option<u16>);
 /// One IKE SA proposal, each list in order of preference. The D-H groups are in [`Ikev2Config::dh_groups`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IkeProposal {
+    /// The ciphers.
     pub encryption: Vec<EncryptionOffer>,
+    /// The pseudorandom functions.
     pub prf: Vec<PseudoRandomFunction>,
     /// Empty, or [`IntegrityAlgorithm::None`] alone, when the ciphers are AEAD.
     pub integrity: Vec<IntegrityAlgorithm>,
@@ -33,6 +37,7 @@ pub struct IkeProposal {
 /// One ESP proposal, each list in order of preference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EspProposal {
+    /// The ciphers.
     pub encryption: Vec<EncryptionOffer>,
     /// Empty, or [`IntegrityAlgorithm::None`] alone, when the ciphers are AEAD.
     pub integrity: Vec<IntegrityAlgorithm>,
@@ -139,6 +144,7 @@ pub struct Ikev2Config {
     /// Whether an RSA certificate signs with RSASSA-PSS once the gateway supports AUTH method 14. A gateway has no
     /// way to say that it does not support PSS; for one of those, this selects RSASSA-PKCS1-v1_5.
     pub rsa_pss: bool,
+    /// The extensions of Check Point gateways, `None` for any other.
     pub check_point: Option<CheckPointExtensions>,
 }
 
@@ -253,17 +259,21 @@ impl Ikev2Config {
     }
 
     /// Checks that everything offered can be keyed, so a mistake surfaces here and not as a failed exchange.
-    pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.ike_proposals.is_empty(), "No IKE proposals");
-        anyhow::ensure!(!self.esp_proposals.is_empty(), "No ESP proposals");
-        anyhow::ensure!(!self.dh_groups.is_empty(), "No D-H groups");
-        anyhow::ensure!(
+    pub fn validate(&self) -> Result<()> {
+        self.check().map_err(|e| e.with_kind(ErrorKind::InvalidInput))
+    }
+
+    fn check(&self) -> Result<()> {
+        ensure!(!self.ike_proposals.is_empty(), "No IKE proposals");
+        ensure!(!self.esp_proposals.is_empty(), "No ESP proposals");
+        ensure!(!self.dh_groups.is_empty(), "No D-H groups");
+        ensure!(
             !self.ts_i.is_empty() && !self.ts_r.is_empty(),
             "No traffic selectors for one of the sides"
         );
 
         for selector in self.ts_i.iter().chain(&self.ts_r) {
-            anyhow::ensure!(
+            ensure!(
                 TrafficSelector::any_ipv4().contains(selector),
                 "Not a valid IPv4 traffic selector: {selector:?}"
             );
@@ -275,7 +285,7 @@ impl Ikev2Config {
 
         for proposal in &self.ike_proposals {
             validate_ciphers(&proposal.encryption, &proposal.integrity).context("Invalid IKE proposal")?;
-            anyhow::ensure!(!proposal.prf.is_empty(), "Invalid IKE proposal: no PRF");
+            ensure!(!proposal.prf.is_empty(), "Invalid IKE proposal: no PRF");
             for prf in &proposal.prf {
                 prf.to_digest_type()?;
             }
@@ -294,7 +304,7 @@ impl Ikev2Config {
         }
 
         for hash in &self.signature_hashes {
-            anyhow::ensure!(hash.is_supported(), "Unsupported signature hash {hash:?}");
+            ensure!(hash.is_supported(), "Unsupported signature hash {hash:?}");
         }
 
         Ok(())
@@ -441,24 +451,24 @@ fn key_len((algorithm, key_len): &EncryptionOffer) -> usize {
 
 /// A responder picks one transform of each type within a proposal, so an AEAD cipher next to an HMAC could be
 /// answered with both (RFC 7296 §3.3).
-fn validate_ciphers(encryption: &[EncryptionOffer], integrity: &[IntegrityAlgorithm]) -> anyhow::Result<()> {
-    anyhow::ensure!(!encryption.is_empty(), "no encryption algorithm");
+fn validate_ciphers(encryption: &[EncryptionOffer], integrity: &[IntegrityAlgorithm]) -> Result<()> {
+    ensure!(!encryption.is_empty(), "no encryption algorithm");
 
     for offer in encryption {
         offer.0.to_cipher_type(key_len(offer))?;
     }
 
     if encryption.iter().any(|(algorithm, _)| algorithm.is_aead()) {
-        anyhow::ensure!(
+        ensure!(
             encryption.iter().all(|(algorithm, _)| algorithm.is_aead()),
             "AEAD and other ciphers mixed"
         );
-        anyhow::ensure!(
+        ensure!(
             integrity.iter().all(|algorithm| *algorithm == IntegrityAlgorithm::None),
             "an AEAD cipher takes no integrity algorithm"
         );
     } else {
-        anyhow::ensure!(!integrity.is_empty(), "no integrity algorithm");
+        ensure!(!integrity.is_empty(), "no integrity algorithm");
         for algorithm in integrity {
             algorithm.to_digest_type()?;
         }

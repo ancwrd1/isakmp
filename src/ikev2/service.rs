@@ -6,12 +6,11 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Context;
 use bytes::{BufMut, Bytes, BytesMut};
 use openssl::sha::sha1;
 use rand::random;
 use secrecy::SecretSlice;
-use tokio::time::{Instant, error::Elapsed};
+use tokio::time::Instant;
 use tracing::{debug, trace, warn};
 
 use crate::{
@@ -19,6 +18,7 @@ use crate::{
         ClientCertificate, certificate_authority_hashes, find_by_key_hash, from_der_or_pem, validate_peer_certificates,
     },
     crypto::GroupType,
+    error::{Context, Error, ErrorKind, Result},
     ikev2::{
         config::{IkeProposal, Ikev2Config},
         eap::EapMessage,
@@ -49,8 +49,11 @@ const CERTREQ_HASH_LEN: usize = 20;
 
 /// The peer answered one of our requests with an error notify.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ExchangeRejected {
+    /// The exchange that failed.
     pub exchange_type: ExchangeType,
+    /// The peer's reason.
     pub notify_type: NotifyType,
     /// The group an INVALID_KE_PAYLOAD asks for.
     pub dh_group: Option<DhGroup>,
@@ -63,6 +66,16 @@ impl std::fmt::Display for ExchangeRejected {
 }
 
 impl std::error::Error for ExchangeRejected {}
+
+impl ExchangeRejected {
+    pub(crate) fn new(message: &Ikev2Message, notify_type: NotifyType) -> Self {
+        Self {
+            exchange_type: message.exchange_type,
+            notify_type,
+            dh_group: Ikev2Service::wanted_group(message),
+        }
+    }
+}
 
 // RFC 7296 §2.1: the initiator retransmits with an exponential backoff until the exchange times out. Starting
 // at one second, a request is sent four times in the default 10 seconds before giving up. Every request
@@ -92,14 +105,24 @@ fn nat_detection_hash(initiator_spi: u64, responder_spi: u64, endpoint: SocketAd
 
 /// What IKE_SA_INIT settled, beyond the key schedule the session now holds.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct SaInitResult {
+    /// Whether there is a NAT in front of us.
     pub local_nat: bool,
+    /// Whether there is a NAT in front of the gateway.
     pub remote_nat: bool,
     /// Whether ESP goes in UDP: there is a NAT, or [`Ikev2Config::force_udp_encapsulation`] claims one.
     pub udp_encapsulation: bool,
+    /// The notifications in the response.
     pub notifies: Vec<NotifyPayload>,
 }
 
+/// Runs the exchanges of an [`Ikev2Session`]: [`do_sa_init`](Self::do_sa_init), then [`do_auth`](Self::do_auth) and
+/// [`step`](Self::step) for as long as the gateway has questions. After that the keys of the child SA are in the
+/// session.
+///
+/// While the tunnel is up, the caller passes what [`poll_request`](Self::poll_request) returns to
+/// [`handle_request`](Self::handle_request), and replaces the SAs before they expire.
 pub struct Ikev2Service {
     config: Ikev2Config,
     transport: Box<dyn IsakmpTransport<Ikev2Message> + Send + Sync>,
@@ -117,7 +140,7 @@ impl Ikev2Service {
         transport: Box<dyn IsakmpTransport<Ikev2Message> + Send + Sync>,
         session: Ikev2Session,
         config: Ikev2Config,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self> {
         config.validate()?;
 
         Ok(Self {
@@ -131,10 +154,12 @@ impl Ikev2Service {
         })
     }
 
+    /// The session, which shares its state with all of its clones.
     pub fn session(&mut self) -> &mut Ikev2Session {
         &mut self.session
     }
 
+    /// What the service offers and accepts.
     pub fn config(&self) -> &Ikev2Config {
         &self.config
     }
@@ -151,6 +176,7 @@ impl Ikev2Service {
         }
     }
 
+    /// The Message ID of our next request.
     pub fn message_id(&self) -> u32 {
         self.message_id
     }
@@ -232,13 +258,22 @@ impl Ikev2Service {
         }
     }
 
-    pub async fn do_sa_init(&mut self, local: SocketAddrV4, gateway: SocketAddrV4) -> anyhow::Result<SaInitResult> {
+    /// Negotiates the IKE SA (RFC 7296 §1.2). `local` and `gateway` are the ends of the transport's socket, for NAT
+    /// detection.
+    ///
+    /// If the result calls for UDP encapsulation and the gateway was reached on port 500, it expects us on port 4500
+    /// from here on (RFC 7296 §2.23).
+    pub async fn do_sa_init(&mut self, local: SocketAddrV4, gateway: SocketAddrV4) -> Result<SaInitResult> {
         debug!("Begin IKE_SA_INIT");
 
         self.local_address = Some(*local.ip());
 
         if !self.config.dh_groups.contains(&self.session.dh_group().into()) {
-            let group = self.config.dh_groups.first().context("No D-H groups")?;
+            let group = self
+                .config
+                .dh_groups
+                .first()
+                .ok_or_else(|| err!(InvalidInput, "No D-H groups"))?;
             self.session.set_dh_group(group.to_group_type()?)?;
         }
 
@@ -247,7 +282,7 @@ impl Ikev2Service {
 
         let response = loop {
             attempt += 1;
-            anyhow::ensure!(
+            ensure!(
                 attempt <= MAX_SA_INIT_ATTEMPTS,
                 "IKE_SA_INIT did not settle in {MAX_SA_INIT_ATTEMPTS} attempts"
             );
@@ -273,13 +308,15 @@ impl Ikev2Service {
                         .context("INVALID_KE_PAYLOAD without a group")?;
 
                     let group_type = GroupType::from_group_id(group)?;
-                    anyhow::ensure!(
+                    ensure!(
                         group_type != self.session.dh_group(),
+                        NoProposal,
                         "IKE_SA_INIT rejected: responder wants D-H group {group}, which it was just offered"
                     );
                     // the notify is not authenticated, so it must not talk us into a group we would not offer
-                    anyhow::ensure!(
+                    ensure!(
                         self.config.dh_groups.contains(&group.into()),
+                        NoProposal,
                         "IKE_SA_INIT rejected: responder wants D-H group {group}, which is not offered"
                     );
 
@@ -293,7 +330,10 @@ impl Ikev2Service {
                     cookie = None;
                     continue;
                 }
-                Some(notify) => anyhow::bail!("IKE_SA_INIT rejected: {:?}", notify),
+                Some(notify) => {
+                    return Err(ExchangeRejected::new(&response, notify))
+                        .with_context(|| format!("IKE_SA_INIT rejected: {notify:?}"));
+                }
                 None => break response,
             }
         };
@@ -405,7 +445,7 @@ impl Ikev2Service {
         data.first_chunk().map(|group| u16::from_be_bytes(*group).into())
     }
 
-    fn parse_sa_init(&self, response: &Ikev2Message) -> anyhow::Result<(Ikev2SaProposal, Bytes, Bytes)> {
+    fn parse_sa_init(&self, response: &Ikev2Message) -> Result<(Ikev2SaProposal, Bytes, Bytes)> {
         let proposal = response
             .payloads
             .iter()
@@ -458,7 +498,7 @@ impl Ikev2Service {
     }
 
     /// The algorithms a responder chose from our offer. The SPIs are left at zero.
-    fn negotiated_ike_proposal(&self, proposal: &Proposal) -> anyhow::Result<Ikev2SaProposal> {
+    fn negotiated_ike_proposal(&self, proposal: &Proposal) -> Result<Ikev2SaProposal> {
         let offered = self
             .config
             .offered_ike_proposal(proposal.proposal_num)
@@ -555,11 +595,14 @@ impl Ikev2Service {
     }
 }
 
+/// Who logs in, and how to recognise the gateway. See [`Ikev2AuthRequest::new`].
 #[derive(Debug, Clone)]
 pub struct Ikev2AuthRequest {
+    /// The user name, for a login with a password. May be empty for the others.
     pub username: String,
     /// The CCC auth blob, sent only with the Check Point extensions
     pub auth_blob: String,
+    /// The machine's name, which a login with a machine certificate needs.
     pub machine_name: Option<String>,
     /// How to validate the gateway's certificate. A pre-shared key login has none.
     pub certificate_validation: IkeCertificateValidation,
@@ -584,12 +627,16 @@ impl Ikev2AuthRequest {
     }
 }
 
+/// A question of the gateway for the user.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct AuthPrompt {
+    /// The EAP request.
     pub eap: EapMessage,
 }
 
 impl AuthPrompt {
+    /// The method, which says what kind of answer is wanted.
     pub fn eap_type(&self) -> Option<EapType> {
         self.eap.eap_type
     }
@@ -601,22 +648,31 @@ impl AuthPrompt {
     }
 }
 
+/// Where a login has got to.
 #[derive(Debug)]
 pub enum Ikev2Step {
     /// The user has to answer. With the Check Point profile every EAP request comes here; otherwise those for the
     /// identity, for a method we lack and for the end of EAP-MSCHAPv2 are answered without.
     NeedsChallenge(AuthPrompt),
+    /// The login succeeded, and the tunnel is up.
     Done(Box<AuthResult>),
 }
 
+/// The address the gateway renewed.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct OfficeModeLease {
+    /// The address.
     pub address: Ipv4Addr,
+    /// Its netmask, if stated.
     pub netmask: Option<Ipv4Addr>,
+    /// For how long the address is ours, if stated.
     pub expiry: Option<Duration>,
 }
 
+/// What the peer asked for in a request of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PeerRequest {
     /// The peer rekeyed the child SA. `esp_in`/`esp_out` now hold new keys and SPIs
     ChildSaRekeyed,
@@ -628,24 +684,34 @@ pub enum PeerRequest {
     Other,
 }
 
+/// The outcome of a login.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct AuthResult {
     /// The address the gateway assigned and what came with it. Always present with the Check Point extensions;
     /// otherwise `None` when the gateway assigned no address.
     pub office_mode: Option<OfficeMode>,
     /// Every attribute of the CFG_REPLY; empty when there was none.
     pub config_reply: Vec<ConfigurationAttribute>,
+    /// What the tunnel carries on our side: the source addresses we may use.
     pub ts_i: Vec<TrafficSelector>,
+    /// What the tunnel carries on the gateway's side: the destinations behind it.
     pub ts_r: Vec<TrafficSelector>,
+    /// The notifications in the last response.
     pub notifies: Vec<NotifyPayload>,
+    /// For how long the address is ours, if stated. [`Ikev2Service::renew_office_mode`] extends it.
     pub address_expiry: Option<Duration>,
+    /// The status Check Point gateways send with it.
     pub auth_log: Option<Bytes>,
 }
 
 /// The traffic selectors the peer narrowed a CREATE_CHILD_SA to; empty when it sent none.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ChildSaResult {
+    /// What the child SA carries on our side.
     pub ts_i: Vec<TrafficSelector>,
+    /// What the child SA carries on the gateway's side.
     pub ts_r: Vec<TrafficSelector>,
 }
 
@@ -721,10 +787,15 @@ impl Retransmission {
 }
 
 impl Ikev2Service {
-    pub async fn do_auth(&mut self, request: Ikev2AuthRequest) -> anyhow::Result<Ikev2Step> {
+    /// Logs in (RFC 7296 §1.2), with whatever the session's [`Identity`](crate::model::Identity) is, and sets up the
+    /// first child SA. Call it after [`do_sa_init`](Self::do_sa_init).
+    ///
+    /// A login with a password, or with a machine certificate, goes on with questions to be answered with
+    /// [`step`](Self::step).
+    pub async fn do_auth(&mut self, request: Ikev2AuthRequest) -> Result<Ikev2Step> {
         debug!("Begin IKE_AUTH");
 
-        anyhow::ensure!(self.session.is_keyed(), "IKE_AUTH before IKE_SA_INIT");
+        ensure!(self.session.is_keyed(), InvalidInput, "IKE_AUTH before IKE_SA_INIT");
 
         self.session.set_eap_msk(None);
 
@@ -742,7 +813,7 @@ impl Ikev2Service {
                 let machine_name = request
                     .machine_name
                     .as_deref()
-                    .context("A machine certificate needs the machine name for IDi")?;
+                    .ok_or_else(|| err!(InvalidInput, "A machine certificate needs the machine name for IDi"))?;
 
                 IdentificationPayload::key_id(format!("{machine_name}$"))
             }
@@ -824,10 +895,13 @@ impl Ikev2Service {
         }
     }
 
-    async fn do_second_auth(&mut self, user_id: IdentificationPayload) -> anyhow::Result<Ikev2Step> {
+    async fn do_second_auth(&mut self, user_id: IdentificationPayload) -> Result<Ikev2Step> {
         debug!("Machine authenticated, beginning the user's authentication round");
 
-        self.auth.as_mut().context("IKE_AUTH is not running")?.id_i = user_id.clone();
+        self.auth
+            .as_mut()
+            .ok_or_else(|| err!(InvalidInput, "IKE_AUTH is not running"))?
+            .id_i = user_id.clone();
 
         let response = self
             .exchange(
@@ -849,7 +923,7 @@ impl Ikev2Service {
         &self,
         client_auth: &ClientAuth,
         validation: &IkeCertificateValidation,
-    ) -> anyhow::Result<Option<Payload>> {
+    ) -> Result<Option<Payload>> {
         let data = match (validation, client_auth) {
             // the gateway authenticates with the key as well
             (_, ClientAuth::PreSharedKey) => return Ok(None),
@@ -872,7 +946,7 @@ impl Ikev2Service {
         certificate_request: Option<Payload>,
         esp_spi: u32,
         auth_blob: Bytes,
-    ) -> anyhow::Result<Vec<Payload>> {
+    ) -> Result<Vec<Payload>> {
         let mut payloads = vec![Payload::IdentificationInitiator(id_i.clone())];
         // RFC 7296 §1.2: CERTREQ and IDr go between our certificates and AUTH
         let responder_payloads = certificate_request
@@ -978,7 +1052,7 @@ impl Ikev2Service {
         &self,
         response: &Ikev2Message,
         round: ResponderAuth,
-    ) -> anyhow::Result<(IdentificationPayload, Vec<Bytes>)> {
+    ) -> Result<(IdentificationPayload, Vec<Bytes>)> {
         let (id_r, certificates) = Self::responder_identity(response)?;
 
         let auth = response
@@ -991,7 +1065,8 @@ impl Ikev2Service {
             .context("No AUTH payload in the IKE_AUTH response")?;
 
         self.session
-            .verify_auth_r(&id_r.to_bytes(), auth, &certificates, round)?;
+            .verify_auth_r(&id_r.to_bytes(), auth, &certificates, round)
+            .map_err(|e| e.with_kind(ErrorKind::Authentication))?;
         debug!("Responder authenticated with {:?}", auth.auth_method);
 
         Ok((id_r, certificates))
@@ -1005,10 +1080,11 @@ impl Ikev2Service {
         id_r: &IdentificationPayload,
         certificates: &[Bytes],
         validation: &IkeCertificateValidation,
-    ) -> anyhow::Result<()> {
+    ) -> Result<()> {
         if let Some(expected) = &self.config.id_r {
-            anyhow::ensure!(
+            ensure!(
                 expected.matches(id_r),
+                Authentication,
                 "Responder identifies itself as {id_r:?}, expected {expected:?}"
             );
             return Ok(());
@@ -1024,24 +1100,26 @@ impl Ikev2Service {
         }
 
         // what Check Point gateways put in IDr has not been observed to follow the certificate
-        anyhow::ensure!(
+        ensure!(
             self.config.check_point.is_some(),
+            Authentication,
             "Responder identifies itself as {id_r:?}, which is not in its certificate"
         );
         warn!("Responder identifies itself as {id_r:?}, which is not in its certificate");
         Ok(())
     }
 
-    pub async fn step(&mut self, answer: Bytes) -> anyhow::Result<Ikev2Step> {
+    /// Answers the question that [`do_auth`](Self::do_auth) or the last `step` returned.
+    pub async fn step(&mut self, answer: Bytes) -> Result<Ikev2Step> {
         let (auth, pending) = self
             .auth
             .as_mut()
             .and_then(|auth| auth.pending.take().map(|pending| (auth, pending)))
-            .context("No outstanding challenge to answer")?;
+            .ok_or_else(|| err!(InvalidInput, "No outstanding challenge to answer"))?;
 
         let answer = if self.config.check_point.is_none() && pending.eap_type == Some(EapType::MsChapV2) {
             let mschapv2::Request::Challenge { id, challenge } = mschapv2::Request::parse(&pending.data)? else {
-                anyhow::bail!("No EAP-MSCHAPv2 challenge to answer");
+                bail!(InvalidInput, "No EAP-MSCHAPv2 challenge to answer");
             };
             let (response, answered) = mschapv2::respond(id, &challenge, &auth.username, &answer)?;
             auth.mschapv2 = MsChapV2::Answered(answered);
@@ -1055,7 +1133,7 @@ impl Ikev2Service {
         self.continue_auth(response).await
     }
 
-    async fn answer_eap(&mut self, answer: EapMessage, retransmit: bool) -> anyhow::Result<Ikev2Message> {
+    async fn answer_eap(&mut self, answer: EapMessage, retransmit: bool) -> Result<Ikev2Message> {
         self.exchange(
             ExchangeType::IkeAuth,
             vec![Payload::Eap(BasicPayload::new_sensitive(answer.to_bytes()))],
@@ -1066,13 +1144,16 @@ impl Ikev2Service {
     }
 
     /// The answer to an EAP request that needs nothing from the user, `None` when it does.
-    fn automatic_eap_answer(&mut self, request: &EapMessage) -> anyhow::Result<Option<EapMessage>> {
-        anyhow::ensure!(request.code == EapCode::Request, "Unexpected EAP {:?}", request.code);
-        let auth = self.auth.as_mut().context("IKE_AUTH is not running")?;
+    fn automatic_eap_answer(&mut self, request: &EapMessage) -> Result<Option<EapMessage>> {
+        ensure!(request.code == EapCode::Request, "Unexpected EAP {:?}", request.code);
+        let auth = self
+            .auth
+            .as_mut()
+            .ok_or_else(|| err!(InvalidInput, "IKE_AUTH is not running"))?;
 
         let data = match request.eap_type {
             Some(EapType::Identity) => {
-                anyhow::ensure!(
+                ensure!(
                     !auth.username.is_empty(),
                     "The gateway asks for a user name, and there is none"
                 );
@@ -1087,7 +1168,11 @@ impl Ikev2Service {
                 let state = std::mem::replace(&mut auth.mschapv2, MsChapV2::NotStarted);
                 match (mschapv2::Request::parse(&request.data)?, state) {
                     (mschapv2::Request::Challenge { .. }, MsChapV2::NotStarted) => {
-                        anyhow::ensure!(!auth.username.is_empty(), "EAP-MSCHAPv2 needs a user name");
+                        ensure!(
+                            !auth.username.is_empty(),
+                            InvalidInput,
+                            "EAP-MSCHAPv2 needs a user name"
+                        );
                         return Ok(None);
                     }
                     (mschapv2::Request::Success { message }, MsChapV2::Answered(answered)) => {
@@ -1099,12 +1184,12 @@ impl Ikev2Service {
                         auth.mschapv2 = MsChapV2::Failed(mschapv2::failure_reason(&message));
                         Bytes::from_static(mschapv2::FAILURE_RESPONSE)
                     }
-                    _ => anyhow::bail!("EAP-MSCHAPv2 request out of order"),
+                    _ => bail!("EAP-MSCHAPv2 request out of order"),
                 }
             }
             // RFC 3748 §2.1: once a method has begun there is no other
             _ if !matches!(auth.mschapv2, MsChapV2::NotStarted) => {
-                anyhow::bail!("The gateway changed the EAP method to {:?}", request.eap_type)
+                bail!("The gateway changed the EAP method to {:?}", request.eap_type)
             }
             Some(EapType::GenericTokenCard | EapType::OneTimePassword) => return Ok(None),
             // RFC 3748 §5.3.1: the methods we would rather have
@@ -1121,7 +1206,7 @@ impl Ikev2Service {
         Ok(Some(EapMessage::response(request, data)))
     }
 
-    async fn continue_auth(&mut self, mut response: Ikev2Message) -> anyhow::Result<Ikev2Step> {
+    async fn continue_auth(&mut self, mut response: Ikev2Message) -> Result<Ikev2Step> {
         for _ in 0..MAX_AUTOMATIC_EAP_ANSWERS {
             match self.process_auth(response).await? {
                 AuthProgress::Step(step) => return Ok(step),
@@ -1129,10 +1214,10 @@ impl Ikev2Service {
             }
         }
 
-        anyhow::bail!("The gateway keeps sending EAP requests")
+        bail!("The gateway keeps sending EAP requests")
     }
 
-    async fn process_auth(&mut self, response: Ikev2Message) -> anyhow::Result<AuthProgress> {
+    async fn process_auth(&mut self, response: Ikev2Message) -> Result<AuthProgress> {
         let eap = response
             .payloads
             .iter()
@@ -1148,8 +1233,9 @@ impl Ikev2Service {
         });
 
         let Some(eap) = eap else {
-            anyhow::ensure!(
+            ensure!(
                 self.auth.as_ref().is_some_and(|auth| auth.authenticated),
+                Authentication,
                 "Responder did not request EAP, and the user has not authenticated"
             );
 
@@ -1159,24 +1245,31 @@ impl Ikev2Service {
         };
 
         // whoever else has the key could be asking for the password
-        anyhow::ensure!(
+        ensure!(
             !self.session.has_pre_shared_key(),
+            Authentication,
             "Responder requested EAP in a pre-shared key login"
         );
 
         match eap.code {
             EapCode::Failure => {
                 return Err(match self.auth.as_mut().map(|auth| &auth.mschapv2) {
-                    Some(MsChapV2::Failed(reason)) => anyhow::anyhow!("{reason}"),
+                    Some(MsChapV2::Failed(reason)) => err!(Authentication, "{reason}"),
                     _ => Self::eap_failure(&response),
                 });
             }
             EapCode::Success => {
-                let auth = self.auth.as_mut().context("IKE_AUTH is not running")?;
+                let auth = self
+                    .auth
+                    .as_mut()
+                    .ok_or_else(|| err!(InvalidInput, "IKE_AUTH is not running"))?;
                 match std::mem::replace(&mut auth.mschapv2, MsChapV2::NotStarted) {
                     MsChapV2::NotStarted => {}
                     MsChapV2::Answered(_) | MsChapV2::Failed(_) => {
-                        anyhow::bail!("The EAP server did not prove that it knows the password")
+                        bail!(
+                            Authentication,
+                            "The EAP server did not prove that it knows the password"
+                        )
                     }
                     MsChapV2::Verified(msk) => self.session.set_eap_msk(Some(msk)),
                 }
@@ -1193,14 +1286,22 @@ impl Ikev2Service {
                     return Ok(AuthProgress::Answer(answer));
                 }
 
-                let auth = self.auth.as_mut().context("IKE_AUTH is not running")?;
+                let auth = self
+                    .auth
+                    .as_mut()
+                    .ok_or_else(|| err!(InvalidInput, "IKE_AUTH is not running"))?;
                 auth.pending = Some(eap.clone());
 
                 return Ok(AuthProgress::Step(Ikev2Step::NeedsChallenge(AuthPrompt { eap })));
             }
         }
 
-        let id_i = self.auth.as_ref().context("IKE_AUTH is not running")?.id_i.clone();
+        let id_i = self
+            .auth
+            .as_ref()
+            .ok_or_else(|| err!(InvalidInput, "IKE_AUTH is not running"))?
+            .id_i
+            .clone();
         let auth = self.session.auth_i(&id_i.to_bytes())?;
 
         let response = self
@@ -1210,8 +1311,11 @@ impl Ikev2Service {
         self.finish(response, auth_log).map(AuthProgress::done)
     }
 
-    fn finish(&mut self, response: Ikev2Message, auth_log: Option<Bytes>) -> anyhow::Result<AuthResult> {
-        let context = self.auth.take().context("IKE_AUTH is not running")?;
+    fn finish(&mut self, response: Ikev2Message, auth_log: Option<Bytes>) -> Result<AuthResult> {
+        let context = self
+            .auth
+            .take()
+            .ok_or_else(|| err!(InvalidInput, "IKE_AUTH is not running"))?;
 
         let auth = response
             .payloads
@@ -1222,12 +1326,14 @@ impl Ikev2Service {
             })
             .context("No AUTH payload in the final IKE_AUTH response")?;
 
-        self.session.verify_auth_r(
-            &context.id_r.to_bytes(),
-            auth,
-            &context.certificates,
-            context.final_auth,
-        )?;
+        self.session
+            .verify_auth_r(
+                &context.id_r.to_bytes(),
+                auth,
+                &context.certificates,
+                context.final_auth,
+            )
+            .map_err(|e| e.with_kind(ErrorKind::Authentication))?;
 
         // the first child SA has the key exchange of IKE_SA_INIT (RFC 7296 §1.2)
         let (proposal, _) = self.parse_esp_proposal(&response, context.esp_spi)?;
@@ -1241,11 +1347,11 @@ impl Ikev2Service {
         let office_mode = Self::office_mode_from(config_reply.as_deref().unwrap_or_default(), context.username)?;
 
         if self.config.check_point.is_some() {
-            anyhow::ensure!(
+            ensure!(
                 config_reply.is_some(),
                 "No CFG_REPLY payload in the final IKE_AUTH response"
             );
-            anyhow::ensure!(office_mode.is_some(), "No address in the CFG_REPLY");
+            ensure!(office_mode.is_some(), "No address in the CFG_REPLY");
         }
 
         self.session.init_from_child_sa(proposal)?;
@@ -1299,7 +1405,7 @@ impl Ikev2Service {
         payloads: Vec<Payload>,
         timeout: Option<Duration>,
         retransmit: bool,
-    ) -> anyhow::Result<Ikev2Message> {
+    ) -> Result<Ikev2Message> {
         let sa = (self.session.initiator_spi(), self.session.responder_spi());
         let message_id = self.message_id;
 
@@ -1312,12 +1418,7 @@ impl Ikev2Service {
         self.message_id += 1;
 
         if let Some(notify_type) = response.error_notify() {
-            return Err(ExchangeRejected {
-                exchange_type,
-                notify_type,
-                dh_group: Self::wanted_group(&response),
-            }
-            .into());
+            return Err(ExchangeRejected::new(&response, notify_type).into());
         }
 
         Ok(response)
@@ -1332,7 +1433,7 @@ impl Ikev2Service {
         payloads: Vec<Payload>,
         timeout: Option<Duration>,
         retransmit: bool,
-    ) -> anyhow::Result<Ikev2Message> {
+    ) -> Result<Ikev2Message> {
         let request = Ikev2Message {
             initiator_spi,
             responder_spi,
@@ -1358,7 +1459,8 @@ impl Ikev2Service {
                 self.acknowledge(&response).await?;
 
                 if let Some(notify_type) = response.error_notify() {
-                    anyhow::bail!("IKEv2 notify error {:?}", notify_type);
+                    return Err(ExchangeRejected::new(&response, notify_type))
+                        .with_context(|| format!("IKEv2 notify error {notify_type:?}"));
                 }
                 continue;
             }
@@ -1392,7 +1494,7 @@ impl Ikev2Service {
     /// Receives the next message before the request's deadline, sending the outstanding request again
     /// whenever a backoff interval passes without one: a single lost datagram would otherwise fail the
     /// whole exchange. The schedule carries over between calls, so a message set aside does not restart it.
-    async fn receive_response(&mut self, retransmission: &mut Retransmission) -> anyhow::Result<Ikev2Message> {
+    async fn receive_response(&mut self, retransmission: &mut Retransmission) -> Result<Ikev2Message> {
         loop {
             let wait = match retransmission.next {
                 Some(next) => retransmission.deadline.min(next),
@@ -1406,7 +1508,7 @@ impl Ikev2Service {
             {
                 Err(e)
                     if retransmission.next.is_some()
-                        && e.is::<Elapsed>()
+                        && e.kind() == ErrorKind::Timeout
                         && Instant::now() < retransmission.deadline =>
                 {
                     retransmission.count += 1;
@@ -1423,7 +1525,9 @@ impl Ikev2Service {
         }
     }
 
-    pub async fn rekey_child_sa(&mut self) -> anyhow::Result<ChildSaResult> {
+    /// Replaces the child SA with one that has new keys and SPIs (RFC 7296 §1.3.3), and deletes the old one. If the
+    /// peer no longer has it, a new one is set up all the same.
+    pub async fn rekey_child_sa(&mut self) -> Result<ChildSaResult> {
         debug!("Rekeying the child SA");
 
         let replacing = self.session.esp_in().spi;
@@ -1434,7 +1538,7 @@ impl Ikev2Service {
 
         match self.establish_child_sa(Some(replacing)).await {
             Err(e)
-                if e.downcast_ref::<ExchangeRejected>()
+                if e.rejection()
                     .is_some_and(|r| r.notify_type == NotifyType::ChildSaNotFound) =>
             {
                 // The peer dropped the SA while nobody was answering, e.g. across a
@@ -1446,7 +1550,8 @@ impl Ikev2Service {
         }
     }
 
-    pub async fn create_child_sa(&mut self) -> anyhow::Result<ChildSaResult> {
+    /// Sets up a child SA (RFC 7296 §1.3.1), whose keys replace those in the session. The one before is not deleted.
+    pub async fn create_child_sa(&mut self) -> Result<ChildSaResult> {
         debug!("Creating a child SA");
 
         self.establish_child_sa(None).await
@@ -1458,8 +1563,8 @@ impl Ikev2Service {
         &mut self,
         mut group: DhGroup,
         offered: &[DhGroup],
-        payloads: impl Fn(&Self, &KeyExchange, DhGroup) -> anyhow::Result<Vec<Payload>>,
-    ) -> anyhow::Result<(Ikev2Message, KeyExchange, DhGroup)> {
+        payloads: impl Fn(&Self, &KeyExchange, DhGroup) -> Result<Vec<Payload>>,
+    ) -> Result<(Ikev2Message, KeyExchange, DhGroup)> {
         let mut tried = Vec::new();
 
         loop {
@@ -1471,7 +1576,7 @@ impl Ikev2Service {
                 Ok(response) => return Ok((response, ours, group)),
                 Err(e) => {
                     let wanted = e
-                        .downcast_ref::<ExchangeRejected>()
+                        .rejection()
                         .filter(|rejected| rejected.notify_type == NotifyType::InvalidKePayload)
                         .and_then(|rejected| rejected.dh_group)
                         .filter(|wanted| offered.contains(wanted) && !tried.contains(wanted));
@@ -1487,7 +1592,7 @@ impl Ikev2Service {
         }
     }
 
-    async fn establish_child_sa(&mut self, replacing: Option<u32>) -> anyhow::Result<ChildSaResult> {
+    async fn establish_child_sa(&mut self, replacing: Option<u32>) -> Result<ChildSaResult> {
         let spi: u32 = random();
 
         let (response, nonce, key_exchange) = match self.config.pfs_group(self.session.dh_group().into()) {
@@ -1519,10 +1624,10 @@ impl Ikev2Service {
                 debug!("Peer does without a key exchange for the child SA");
                 Bytes::new()
             }
-            (DhGroup::None, Some(_)) => anyhow::bail!("Responder left out the key exchange of the child SA"),
+            (DhGroup::None, Some(_)) => bail!("Responder left out the key exchange of the child SA"),
             (chosen, Some((ours, group))) if chosen == *group => {
                 let theirs = Self::key_exchange_of(&response).context("No KE payload in the child SA response")?;
-                anyhow::ensure!(
+                ensure!(
                     theirs.dh_group == chosen,
                     "Responder's KE payload is for {:?}",
                     theirs.dh_group
@@ -1530,7 +1635,7 @@ impl Ikev2Service {
                 ours.shared_secret(&theirs.data)?
             }
             (chosen, _) => {
-                anyhow::bail!("Responder chose {chosen:?} for the child SA, which our KE payload is not for")
+                bail!("Responder chose {chosen:?} for the child SA, which our KE payload is not for")
             }
         };
 
@@ -1609,7 +1714,7 @@ impl Ikev2Service {
     /// over as it is. When this fails, the old IKE SA is still the one in use.
     ///
     /// Not tried against a Check Point gateway, which starts these rekeys itself.
-    pub async fn rekey_ike_sa(&mut self) -> anyhow::Result<()> {
+    pub async fn rekey_ike_sa(&mut self) -> Result<()> {
         debug!("Rekeying the IKE SA");
 
         let old_sa = (self.session.initiator_spi(), self.session.responder_spi());
@@ -1619,7 +1724,7 @@ impl Ikev2Service {
         let group = if offered.contains(&session_group) {
             session_group
         } else {
-            *offered.first().context("No D-H groups")?
+            *offered.first().ok_or_else(|| err!(InvalidInput, "No D-H groups"))?
         };
 
         let (response, ours, group) = self
@@ -1647,14 +1752,14 @@ impl Ikev2Service {
                 _ => None,
             })
             .context("No SA payload in the response")?;
-        anyhow::ensure!(
+        ensure!(
             proposal.protocol_id == ProtocolId::Ike,
             "Responder answered an IKE SA rekey with an {:?} proposal",
             proposal.protocol_id
         );
         let chosen = self.negotiated_ike_proposal(proposal)?;
         let key_exchange = Self::key_exchange_of(&response).context("No KE payload in the IKE SA rekey response")?;
-        anyhow::ensure!(
+        ensure!(
             key_exchange.dh_group == group && chosen.dh_group == group,
             "Responder chose {:?} with a KE payload for {:?}, ours was for {group:?}",
             chosen.dh_group,
@@ -1699,15 +1804,15 @@ impl Ikev2Service {
     }
 
     /// The 8-octet SPI of an IKE proposal in a rekey.
-    fn ike_spi_of(proposal: &Proposal) -> anyhow::Result<u64> {
+    fn ike_spi_of(proposal: &Proposal) -> Result<u64> {
         let spi = <[u8; 8]>::try_from(proposal.spi.as_ref())
-            .map_err(|_| anyhow::anyhow!("{}-octet SPI, expected 8", proposal.spi.len()))?;
+            .map_err(|_| err!("{}-octet SPI, expected 8", proposal.spi.len()))?;
         Ok(u64::from_be_bytes(spi))
     }
 
     /// Checks that the gateway still has the IKE SA, with an empty INFORMATIONAL exchange (RFC 7296 §2.4). An
     /// error after [`Ikev2Config::exchange_timeout`] means that it does not, or cannot be reached.
-    pub async fn check_liveness(&mut self) -> anyhow::Result<()> {
+    pub async fn check_liveness(&mut self) -> Result<()> {
         self.exchange(ExchangeType::Informational, Vec::new(), None, true)
             .await
             .context("The gateway does not answer")?;
@@ -1715,7 +1820,8 @@ impl Ikev2Service {
         Ok(())
     }
 
-    pub async fn delete_child_sa(&mut self, spi: u32) -> anyhow::Result<()> {
+    /// Tells the peer that a child SA is gone. `spi` is the one we received on.
+    pub async fn delete_child_sa(&mut self, spi: u32) -> Result<()> {
         debug!("Deleting child SA {:08x}", spi);
 
         let payloads = vec![Payload::Delete(DeletePayload {
@@ -1729,7 +1835,8 @@ impl Ikev2Service {
         Ok(())
     }
 
-    pub async fn delete_ike_sa(&mut self) -> anyhow::Result<()> {
+    /// Tells the peer that the IKE SA is gone, and its child SA with it, and waits for the answer.
+    pub async fn delete_ike_sa(&mut self) -> Result<()> {
         debug!("Deleting the IKE SA");
 
         let payloads = vec![Payload::Delete(DeletePayload {
@@ -1743,12 +1850,16 @@ impl Ikev2Service {
         Ok(())
     }
 
-    pub fn save_session(&mut self, office_mode: &OfficeMode) -> anyhow::Result<Vec<u8>> {
+    /// Serializes the session so that [`load_session`](Self::load_session) can continue it, in another process too.
+    /// The result contains the keys of the IKE SA. `office_mode` is stored with it.
+    pub fn save_session(&mut self, office_mode: Option<&OfficeMode>) -> Result<Vec<u8>> {
         self.session.set_message_id(self.message_id);
         self.session.save(office_mode)
     }
 
-    pub fn load_session(&mut self, data: &[u8]) -> anyhow::Result<OfficeMode> {
+    /// Continues a saved session, and returns the address that was stored with it. The keys of the child SA are not
+    /// saved: call [`rekey_child_sa`](Self::rekey_child_sa) next.
+    pub fn load_session(&mut self, data: &[u8]) -> Result<Option<OfficeMode>> {
         let office_mode = self.session.load(data)?;
         self.message_id = self.session.message_id();
 
@@ -1759,7 +1870,8 @@ impl Ikev2Service {
         Ok(office_mode)
     }
 
-    pub async fn renew_office_mode(&mut self, address: Ipv4Addr) -> anyhow::Result<OfficeModeLease> {
+    /// Extends the lease of the address the gateway assigned.
+    pub async fn renew_office_mode(&mut self, address: Ipv4Addr) -> Result<OfficeModeLease> {
         debug!("Renewing the office mode lease on {}", address);
 
         let payloads = vec![Payload::Configuration(self.config.build_renewal_request(address))];
@@ -1801,7 +1913,7 @@ impl Ikev2Service {
     }
 
     /// Waits briefly for a request the peer may have opened, returning `None` when none arrives in `timeout`.
-    pub async fn poll_request(&mut self, timeout: Duration) -> anyhow::Result<Option<Ikev2Message>> {
+    pub async fn poll_request(&mut self, timeout: Duration) -> Result<Option<Ikev2Message>> {
         match self.transport.receive(timeout).await {
             Ok(message) if !message.is_response() => Ok(Some(message)),
             Ok(message) => {
@@ -1809,14 +1921,14 @@ impl Ikev2Service {
                 Ok(None)
             }
             // nothing to read is the normal case, not a failure
-            Err(e) if e.downcast_ref::<tokio::time::error::Elapsed>().is_some() => Ok(None),
+            Err(e) if e.kind() == ErrorKind::Timeout => Ok(None),
             Err(e) => Err(e),
         }
     }
 
     /// Answers a request the peer opened, and reports what it asked for.
-    pub async fn handle_request(&mut self, request: &Ikev2Message) -> anyhow::Result<PeerRequest> {
-        anyhow::ensure!(!request.is_response(), "Not a peer request");
+    pub async fn handle_request(&mut self, request: &Ikev2Message) -> Result<PeerRequest> {
+        ensure!(!request.is_response(), InvalidInput, "Not a peer request");
 
         match request.exchange_type {
             ExchangeType::CreateChildSa if Self::rekeys_ike_sa(request) => self.answer_ike_sa_rekey(request).await,
@@ -1837,7 +1949,7 @@ impl Ikev2Service {
         })
     }
 
-    async fn answer_informational(&mut self, request: &Ikev2Message) -> anyhow::Result<PeerRequest> {
+    async fn answer_informational(&mut self, request: &Ikev2Message) -> Result<PeerRequest> {
         for notify in request.notifies().filter(|n| n.notify_type.is_error()) {
             warn!(
                 "Peer reports {:?}, SPI: {}",
@@ -1907,12 +2019,12 @@ impl Ikev2Service {
         })
     }
 
-    async fn reject(&mut self, request: &Ikev2Message, notify_type: NotifyType, data: Bytes) -> anyhow::Result<()> {
+    async fn reject(&mut self, request: &Ikev2Message, notify_type: NotifyType, data: Bytes) -> Result<()> {
         self.respond(request, vec![Payload::Notify(NotifyPayload::new(notify_type, data))])
             .await
     }
 
-    async fn answer_ike_sa_rekey(&mut self, request: &Ikev2Message) -> anyhow::Result<PeerRequest> {
+    async fn answer_ike_sa_rekey(&mut self, request: &Ikev2Message) -> Result<PeerRequest> {
         debug!("Peer is rekeying the IKE SA");
 
         let peer_nonce = Self::nonce_of(request)?;
@@ -1997,7 +2109,7 @@ impl Ikev2Service {
         &self,
         request: &Ikev2Message,
         ke_group: DhGroup,
-    ) -> anyhow::Result<(ChosenIkeProposal, Vec<Transform>)> {
+    ) -> Result<(ChosenIkeProposal, Vec<Transform>)> {
         let mut reasons = Vec::new();
 
         for proposal in Self::proposals_of(request)? {
@@ -2009,10 +2121,10 @@ impl Ikev2Service {
             }
         }
 
-        anyhow::bail!("No IKE proposal we accept: {}", reasons.join("; "))
+        bail!(NoProposal, "No IKE proposal we accept: {}", reasons.join("; "))
     }
 
-    fn proposals_of(request: &Ikev2Message) -> anyhow::Result<&[Proposal]> {
+    fn proposals_of(request: &Ikev2Message) -> Result<&[Proposal]> {
         request
             .payloads
             .iter()
@@ -2028,8 +2140,8 @@ impl Ikev2Service {
         proposal: &Proposal,
         offer: &IkeProposal,
         ke_group: DhGroup,
-    ) -> anyhow::Result<(ChosenIkeProposal, Vec<Transform>)> {
-        anyhow::ensure!(
+    ) -> Result<(ChosenIkeProposal, Vec<Transform>)> {
+        ensure!(
             proposal.protocol_id == ProtocolId::Ike,
             "{:?} proposal",
             proposal.protocol_id
@@ -2101,7 +2213,7 @@ impl Ikev2Service {
         Ok((chosen, transforms))
     }
 
-    async fn answer_child_sa_rekey(&mut self, request: &Ikev2Message) -> anyhow::Result<PeerRequest> {
+    async fn answer_child_sa_rekey(&mut self, request: &Ikev2Message) -> Result<PeerRequest> {
         debug!("Peer is rekeying the child SA");
 
         let peer_nonce = Self::nonce_of(request)?;
@@ -2223,7 +2335,7 @@ impl Ikev2Service {
         }
     }
 
-    async fn respond(&mut self, request: &Ikev2Message, payloads: Vec<Payload>) -> anyhow::Result<()> {
+    async fn respond(&mut self, request: &Ikev2Message, payloads: Vec<Payload>) -> Result<()> {
         let response = Ikev2Message {
             initiator_spi: request.initiator_spi,
             responder_spi: request.responder_spi,
@@ -2249,18 +2361,14 @@ impl Ikev2Service {
     ///
     /// The Check Point profile offers all of IPv4, so only a selector its caller cannot use falls outside, and
     /// that has never failed a login.
-    fn negotiated_selectors(
-        &self,
-        response: &Ikev2Message,
-        initiator: bool,
-    ) -> anyhow::Result<Option<Vec<TrafficSelector>>> {
+    fn negotiated_selectors(&self, response: &Ikev2Message, initiator: bool) -> Result<Option<Vec<TrafficSelector>>> {
         let selectors = Self::traffic_selectors_of(response, initiator);
 
         if let Some(selectors) = &selectors
             && !self.config.offers_selectors(initiator, selectors)
         {
             let side = if initiator { "TSi" } else { "TSr" };
-            anyhow::ensure!(
+            ensure!(
                 self.config.check_point.is_some(),
                 "Responder's {side} goes beyond what we offered: {selectors:?}"
             );
@@ -2270,7 +2378,7 @@ impl Ikev2Service {
         Ok(selectors)
     }
 
-    fn nonce_of(message: &Ikev2Message) -> anyhow::Result<Bytes> {
+    fn nonce_of(message: &Ikev2Message) -> Result<Bytes> {
         message
             .payloads
             .iter()
@@ -2287,7 +2395,7 @@ impl Ikev2Service {
         &self,
         request: &Ikev2Message,
         ke_group: DhGroup,
-    ) -> anyhow::Result<(u8, Ikev2EspProposal, DhGroup)> {
+    ) -> Result<(u8, Ikev2EspProposal, DhGroup)> {
         let mut reasons = Vec::new();
 
         for proposal in Self::proposals_of(request)? {
@@ -2300,12 +2408,12 @@ impl Ikev2Service {
             }
         }
 
-        anyhow::bail!("No ESP proposal we accept: {}", reasons.join("; "))
+        bail!(NoProposal, "No ESP proposal we accept: {}", reasons.join("; "))
     }
 
     /// The group for a child SA the peer proposes: that of its KE payload if we accept it, or another that it
     /// has to try again with.
-    fn choose_pfs_group(&self, proposal: &Proposal, ke_group: DhGroup) -> anyhow::Result<DhGroup> {
+    fn choose_pfs_group(&self, proposal: &Proposal, ke_group: DhGroup) -> Result<DhGroup> {
         let accepted = match self.config.pfs_groups.as_slice() {
             [] => &self.config.dh_groups,
             groups => groups,
@@ -2325,11 +2433,11 @@ impl Ikev2Service {
             return Ok(group);
         }
 
-        anyhow::ensure!(
+        ensure!(
             proposed.is_empty() || proposed.contains(&DhGroup::None),
             "No D-H group we accept in {proposed:?}"
         );
-        anyhow::ensure!(self.config.pfs_is_optional(), "No key exchange for the child SA");
+        ensure!(self.config.pfs_is_optional(), "No key exchange for the child SA");
         Ok(DhGroup::None)
     }
 
@@ -2357,7 +2465,7 @@ impl Ikev2Service {
         }
     }
 
-    async fn acknowledge(&mut self, request: &Ikev2Message) -> anyhow::Result<()> {
+    async fn acknowledge(&mut self, request: &Ikev2Message) -> Result<()> {
         let response = Ikev2Message {
             initiator_spi: request.initiator_spi,
             responder_spi: request.responder_spi,
@@ -2379,7 +2487,7 @@ impl Ikev2Service {
     }
 
     // Check Point states the reason in the text part of CP_RA_AUTH_LOG, ahead of its msg_obj.
-    fn eap_failure(response: &Ikev2Message) -> anyhow::Error {
+    fn eap_failure(response: &Ikev2Message) -> Error {
         let reason = response.payloads.iter().find_map(|p| match p {
             Payload::Notify(payload) if payload.notify_type == NotifyType::CpRaAuthLog => payload
                 .data
@@ -2391,12 +2499,12 @@ impl Ikev2Service {
         });
 
         match reason {
-            Some(reason) => anyhow::anyhow!("EAP authentication failed: {reason}"),
-            None => anyhow::anyhow!("EAP authentication failed"),
+            Some(reason) => err!(Authentication, "EAP authentication failed: {reason}"),
+            None => err!(Authentication, "EAP authentication failed"),
         }
     }
 
-    fn responder_identity(response: &Ikev2Message) -> anyhow::Result<(IdentificationPayload, Vec<Bytes>)> {
+    fn responder_identity(response: &Ikev2Message) -> Result<(IdentificationPayload, Vec<Bytes>)> {
         let id_r = response
             .payloads
             .iter()
@@ -2419,7 +2527,7 @@ impl Ikev2Service {
     }
 
     /// The algorithms the responder chose for the child SA, and the group if it chose one.
-    fn parse_esp_proposal(&self, response: &Ikev2Message, spi_i: u32) -> anyhow::Result<(Ikev2EspProposal, DhGroup)> {
+    fn parse_esp_proposal(&self, response: &Ikev2Message, spi_i: u32) -> Result<(Ikev2EspProposal, DhGroup)> {
         let proposal = response
             .payloads
             .iter()
@@ -2439,22 +2547,22 @@ impl Ikev2Service {
     }
 
     /// The first combination of algorithms in a proposal that is also in our offer. Its SPI is the peer's.
-    fn choose_esp_proposal(&self, proposal: &Proposal) -> anyhow::Result<Ikev2EspProposal> {
-        anyhow::ensure!(
+    fn choose_esp_proposal(&self, proposal: &Proposal) -> Result<Ikev2EspProposal> {
+        ensure!(
             proposal.protocol_id == ProtocolId::Esp,
             "{:?} proposal",
             proposal.protocol_id
         );
 
         let spi = <[u8; 4]>::try_from(proposal.spi.as_ref()).map_err(|_| {
-            anyhow::anyhow!(
+            err!(
                 "Child SA proposal carries a {}-octet SPI, expected 4",
                 proposal.spi.len()
             )
         })?;
 
         let mut esn = proposal.transforms.iter().filter_map(Transform::as_esn).peekable();
-        anyhow::ensure!(
+        ensure!(
             esn.peek().is_none() || esn.any(|esn| esn == ExtendedSequenceNumbers::None),
             "Extended sequence numbers, which we did not offer"
         );
@@ -2486,7 +2594,7 @@ impl Ikev2Service {
             }
         }
 
-        anyhow::bail!(
+        bail!(
             "No child SA algorithms but ones we did not offer: {:?}",
             proposal.transforms
         )
@@ -2509,7 +2617,7 @@ impl Ikev2Service {
     }
 
     /// The attributes of the CFG_REPLY, `None` when the gateway sent none.
-    fn parse_config_reply(response: &Ikev2Message) -> anyhow::Result<Option<Vec<ConfigurationAttribute>>> {
+    fn parse_config_reply(response: &Ikev2Message) -> Result<Option<Vec<ConfigurationAttribute>>> {
         let Some(config) = response.payloads.iter().find_map(|p| match p {
             Payload::Configuration(config) => Some(config),
             _ => None,
@@ -2517,7 +2625,7 @@ impl Ikev2Service {
             return Ok(None);
         };
 
-        anyhow::ensure!(
+        ensure!(
             config.cfg_type == ConfigurationType::Reply,
             "Expected a CFG_REPLY, got {:?}",
             config.cfg_type
@@ -2527,7 +2635,7 @@ impl Ikev2Service {
     }
 
     /// `None` when the attributes assign no address.
-    fn office_mode_from(attributes: &[ConfigurationAttribute], username: String) -> anyhow::Result<Option<OfficeMode>> {
+    fn office_mode_from(attributes: &[ConfigurationAttribute], username: String) -> Result<Option<OfficeMode>> {
         let address =
             |data: &Bytes| -> Option<Ipv4Addr> { <[u8; 4]>::try_from(data.as_ref()).ok().map(Ipv4Addr::from) };
 
@@ -2640,12 +2748,12 @@ mod tests {
 
     #[async_trait]
     impl IsakmpTransport<Ikev2Message> for ScriptedTransport {
-        async fn send(&mut self, message: &Ikev2Message) -> anyhow::Result<()> {
+        async fn send(&mut self, message: &Ikev2Message) -> Result<()> {
             self.0.requests.lock().unwrap().push(message.clone());
             Ok(())
         }
 
-        async fn receive(&mut self, _timeout: Duration) -> anyhow::Result<Ikev2Message> {
+        async fn receive(&mut self, _timeout: Duration) -> Result<Ikev2Message> {
             self.0
                 .responses
                 .lock()
@@ -2668,11 +2776,11 @@ mod tests {
 
     #[async_trait]
     impl IsakmpTransport<Ikev2Message> for LossyTransport {
-        async fn send(&mut self, message: &Ikev2Message) -> anyhow::Result<()> {
+        async fn send(&mut self, message: &Ikev2Message) -> Result<()> {
             self.script.send(message).await
         }
 
-        async fn receive(&mut self, timeout: Duration) -> anyhow::Result<Ikev2Message> {
+        async fn receive(&mut self, timeout: Duration) -> Result<Ikev2Message> {
             if self.delivered > 0 || self.losses == 0 {
                 self.delivered = self.delivered.saturating_sub(1);
                 return self.script.receive(timeout).await;
@@ -2681,7 +2789,7 @@ mod tests {
             Ok(tokio::time::timeout(timeout, std::future::pending()).await?)
         }
 
-        async fn retransmit(&mut self) -> anyhow::Result<()> {
+        async fn retransmit(&mut self) -> Result<()> {
             *self.retransmissions.lock().unwrap() += 1;
             Ok(())
         }
@@ -2727,7 +2835,7 @@ mod tests {
 
         let error = service.do_sa_init(LOCAL, GATEWAY).await.unwrap_err();
 
-        assert!(error.is::<Elapsed>());
+        assert!(error.kind() == ErrorKind::Timeout);
         assert_eq!(*retransmissions.lock().unwrap(), 3);
         assert_eq!(started.elapsed(), DEFAULT_TIMEOUT);
     }
@@ -2789,7 +2897,7 @@ mod tests {
 
         let error = service.do_auth(auth_request()).await.unwrap_err();
 
-        assert!(error.is::<Elapsed>());
+        assert!(error.kind() == ErrorKind::Timeout);
         assert_eq!(*retransmissions.lock().unwrap(), 3);
         assert_eq!(started.elapsed(), DEFAULT_TIMEOUT);
     }
@@ -2813,7 +2921,7 @@ mod tests {
         let started = Instant::now();
         let error = service.step(Bytes::from_static(b"secret")).await.unwrap_err();
 
-        assert!(error.is::<Elapsed>());
+        assert!(error.kind() == ErrorKind::Timeout);
         assert_eq!(*retransmissions.lock().unwrap(), 0);
         assert_eq!(started.elapsed(), AUTH_TIMEOUT);
     }
@@ -3978,8 +4086,9 @@ mod tests {
             ],
         ));
 
-        let err = service.do_auth(auth_request()).await.unwrap_err().to_string();
-        assert!(err.contains("RSA AUTH signature does not verify"), "{err}");
+        let err = service.do_auth(auth_request()).await.unwrap_err();
+        assert!(err.to_string().contains("RSA AUTH signature does not verify"), "{err}");
+        assert_eq!(err.kind(), ErrorKind::Authentication);
     }
 
     /// Anyone who ran IKE_SA_INIT with us knows SK_pr, so a MIC keyed by it in the first
@@ -4482,7 +4591,7 @@ mod tests {
 
         let error = service.create_child_sa().await.unwrap_err();
 
-        assert!(error.is::<Elapsed>());
+        assert!(error.kind() == ErrorKind::Timeout);
         assert_eq!(*retransmissions.lock().unwrap(), 3);
         assert_eq!(started.elapsed(), DEFAULT_TIMEOUT);
     }
@@ -4655,7 +4764,7 @@ mod tests {
             dns: Vec::new(),
             domains: Vec::new(),
         };
-        let data = service.save_session(&office_mode).unwrap();
+        let data = service.save_session(Some(&office_mode)).unwrap();
 
         let (mut restored, script) = new_service(|_| Vec::new());
         restored.load_session(&data).unwrap();
@@ -5263,11 +5372,11 @@ mod tests {
         let message_id = service.message_id();
         assert!(message_id > 0, "the login used some");
 
-        let data = service.save_session(&office_mode).unwrap();
+        let data = service.save_session(Some(&office_mode)).unwrap();
 
         // a fresh service, as a reconnect would build
         let (mut restored, _script) = new_service(|_| Vec::new());
-        let loaded = restored.load_session(&data).unwrap();
+        let loaded = restored.load_session(&data).unwrap().unwrap();
 
         assert_eq!(restored.message_id(), message_id);
         assert_eq!(loaded.ccc_session, office_mode.ccc_session);
@@ -5750,7 +5859,7 @@ mod tests {
     async fn login_with(
         config: Ikev2Config,
         change: impl FnOnce(&mut Vec<Payload>),
-    ) -> (Ikev2Service, anyhow::Result<Ikev2Step>) {
+    ) -> (Ikev2Service, Result<Ikev2Step>) {
         let (mut service, script) = user_certificate_service().await;
         service.config = config;
 
@@ -5956,7 +6065,7 @@ mod tests {
     async fn pre_shared_key_login(
         auth: impl FnOnce(&Ikev2Session) -> Payload,
         extra: Vec<Payload>,
-    ) -> (Ikev2Service, Script, anyhow::Result<Ikev2Step>) {
+    ) -> (Ikev2Service, Script, Result<Ikev2Step>) {
         let (mut service, script) = standard_service(pre_shared_key_identity()).await;
         service.config.id_r = Some(responder_id());
         service.config.ts_i = vec![TrafficSelector::any_ipv4()];
@@ -6007,7 +6116,9 @@ mod tests {
     async fn test_pre_shared_key_login_rejects_other_proof() {
         let (service, _, result) =
             pre_shared_key_login(|session| responder_mic(session, &session.session_keys().sk_pr), vec![]).await;
-        assert!(result.unwrap_err().to_string().contains("does not match"));
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("does not match"));
+        assert_eq!(err.kind(), ErrorKind::Authentication);
         assert_eq!(service.session.esp_out().spi, 0);
 
         let (service, _, result) = pre_shared_key_login(
@@ -6194,11 +6305,11 @@ mod tests {
 
     #[async_trait]
     impl IsakmpTransport<Ikev2Message> for WaitingTransport {
-        async fn send(&mut self, message: &Ikev2Message) -> anyhow::Result<()> {
+        async fn send(&mut self, message: &Ikev2Message) -> Result<()> {
             ScriptedTransport(self.0.clone()).send(message).await
         }
 
-        async fn receive(&mut self, _timeout: Duration) -> anyhow::Result<Ikev2Message> {
+        async fn receive(&mut self, _timeout: Duration) -> Result<Ikev2Message> {
             loop {
                 if let Some(message) = self.0.responses.lock().unwrap().pop_front() {
                     return Ok(message);
@@ -6211,14 +6322,14 @@ mod tests {
     }
 
     /// Answers an EAP-MSCHAPv2 challenge, to which the server says `replies`.
-    async fn answered_mschapv2(replies: Vec<Payload>) -> (Script, String) {
+    async fn answered_mschapv2(replies: Vec<Payload>) -> (Script, Error) {
         let (mut service, script) = eap_service(mschapv2_challenge()).await;
         for (message_id, reply) in (2..).zip(replies) {
             script.push(ike_auth_response(&service, message_id, vec![reply]));
         }
         service.do_auth(auth_request()).await.unwrap();
         let err = service.step(Bytes::from_static(b"password")).await.unwrap_err();
-        (script, err.to_string())
+        (script, err)
     }
 
     #[tokio::test]
@@ -6227,7 +6338,8 @@ mod tests {
         let wrong = mschapv2_request(3, format!("S={} M=ok", "00".repeat(20)).as_bytes());
         for reply in [wrong, eap(EapCode::Success, None, b"")] {
             let (script, err) = answered_mschapv2(vec![reply]).await;
-            assert!(err.contains("did not prove"), "{err}");
+            assert!(err.to_string().contains("did not prove"), "{err}");
+            assert_eq!(err.kind(), ErrorKind::Authentication);
             assert_eq!(script.requests().len(), 3);
         }
 
@@ -6246,7 +6358,11 @@ mod tests {
         let failure = mschapv2_request(4, b"E=691 R=1 C=00000000000000000000000000000000 V=3 M=no");
         let (script, err) = answered_mschapv2(vec![failure, eap(EapCode::Failure, None, b"")]).await;
         assert_eq!(sent_eap(&script, 3).data.as_ref(), [4]);
-        assert_eq!(err, "EAP authentication failed: wrong user name or password");
+        assert_eq!(
+            err.to_string(),
+            "EAP authentication failed: wrong user name or password"
+        );
+        assert_eq!(err.kind(), ErrorKind::Authentication);
     }
 
     #[tokio::test]
@@ -6350,7 +6466,7 @@ mod tests {
 
     #[async_trait]
     impl IsakmpTransport<Ikev2Message> for ReactiveTransport {
-        async fn send(&mut self, message: &Ikev2Message) -> anyhow::Result<()> {
+        async fn send(&mut self, message: &Ikev2Message) -> Result<()> {
             self.script.requests.lock().unwrap().push(message.clone());
             if !message.is_response() {
                 for (exchange_type, flags, message_id, payloads) in (self.answers)(message) {
@@ -6366,7 +6482,7 @@ mod tests {
             Ok(())
         }
 
-        async fn receive(&mut self, timeout: Duration) -> anyhow::Result<Ikev2Message> {
+        async fn receive(&mut self, timeout: Duration) -> Result<Ikev2Message> {
             ScriptedTransport(self.script.clone()).receive(timeout).await
         }
 
@@ -6867,6 +6983,7 @@ mod tests {
         tokio::time::pause();
         let err = service.check_liveness().await.unwrap_err();
         assert!(format!("{err:#}").contains("does not answer"), "{err:#}");
+        assert_eq!(err.kind(), ErrorKind::Timeout);
     }
 
     #[tokio::test]

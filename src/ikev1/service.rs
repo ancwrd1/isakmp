@@ -1,17 +1,19 @@
+//! The exchanges of IKEv1.
+
 use std::{collections::VecDeque, net::Ipv4Addr, time::Duration};
 
-use anyhow::Context;
 use byteorder::{BigEndian, ReadBytesExt};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use ipnet::Ipv4Net;
 use itertools::iproduct;
 use rand::random;
-use tokio::time::{Instant, error::Elapsed};
+use tokio::time::Instant;
 use tracing::{debug, trace, warn};
 
 use crate::{
     certs::validate_peer_certificates,
     crypto::{CipherType, SignatureScheme},
+    error::{Context, ErrorKind, Result},
     ikev1::{message::Ikev1Message, model::*, payload::*, session::Ikev1Session},
     message::IKEV1_VERSION,
     model::DataAttribute,
@@ -28,7 +30,7 @@ const RETRANSMIT_MAX: Duration = Duration::from_secs(16);
 // Peer requests waiting for `poll_request`, held while an exchange of ours is outstanding.
 const MAX_PENDING_REQUESTS: usize = 16;
 
-fn get_attributes_payload(response: Ikev1Message) -> anyhow::Result<AttributesPayload> {
+fn get_attributes_payload(response: Ikev1Message) -> Result<AttributesPayload> {
     response
         .payloads
         .into_iter()
@@ -40,10 +42,7 @@ fn get_attributes_payload(response: Ikev1Message) -> anyhow::Result<AttributesPa
 }
 
 /// The ESP authentication algorithm and encryption key length of a quick mode transform.
-fn esp_transform_keys(
-    transform_id: TransformId,
-    attributes: &[DataAttribute],
-) -> anyhow::Result<(EspAuthAlgorithm, usize)> {
+fn esp_transform_keys(transform_id: TransformId, attributes: &[DataAttribute]) -> Result<(EspAuthAlgorithm, usize)> {
     let short_attribute = |attribute_type: EspAttributeType| {
         attributes.iter().find_map(|a| {
             (a.attribute_type == attribute_type.into())
@@ -108,6 +107,13 @@ impl Expected {
     }
 }
 
+/// Runs the exchanges of an [`Ikev1Session`] with a Check Point gateway, one phase at a time and in this order:
+/// [`do_sa_proposal`](Self::do_sa_proposal), [`do_key_exchange`](Self::do_key_exchange),
+/// [`do_identity_protection`](Self::do_identity_protection), [`send_attribute`](Self::send_attribute) for each factor
+/// the gateway asks for, [`send_om_request`](Self::send_om_request) and [`do_esp_proposal`](Self::do_esp_proposal).
+///
+/// Then the ESP keys are in the session, and what the gateway sends on its own comes from
+/// [`poll_request`](Self::poll_request).
 pub struct Ikev1Service {
     socket_timeout: Duration,
     transport: Box<dyn IsakmpTransport<Ikev1Message> + Send + Sync>,
@@ -116,10 +122,8 @@ pub struct Ikev1Service {
 }
 
 impl Ikev1Service {
-    pub fn new(
-        transport: Box<dyn IsakmpTransport<Ikev1Message> + Send + Sync>,
-        session: Ikev1Session,
-    ) -> anyhow::Result<Self> {
+    /// A service for a new session, or for one restored with [`IsakmpSession::load`].
+    pub fn new(transport: Box<dyn IsakmpTransport<Ikev1Message> + Send + Sync>, session: Ikev1Session) -> Result<Self> {
         Ok(Self {
             socket_timeout: DEFAULT_TIMEOUT,
             transport,
@@ -128,13 +132,14 @@ impl Ikev1Service {
         })
     }
 
+    /// The session, which shares its state with all of its clones.
     pub fn session(&mut self) -> &mut Ikev1Session {
         &mut self.session
     }
 
     /// Sends a request and waits for its reply, sending it again whenever a backoff interval passes
     /// without one on an unreliable transport.
-    async fn request(&mut self, message: &Ikev1Message, expected: Expected) -> anyhow::Result<Ikev1Message> {
+    async fn request(&mut self, message: &Ikev1Message, expected: Expected) -> Result<Ikev1Message> {
         self.exchange(message, expected, self.socket_timeout, true).await
     }
 
@@ -144,7 +149,7 @@ impl Ikev1Service {
         expected: Expected,
         timeout: Duration,
         retransmit: bool,
-    ) -> anyhow::Result<Ikev1Message> {
+    ) -> Result<Ikev1Message> {
         if self.transport.is_reliable() {
             // keeps TCPT's resend over a new connection when a stale one turns out to be reset
             let reply = self.transport.send_receive(message, timeout).await?;
@@ -168,7 +173,7 @@ impl Ikev1Service {
         expected: Expected,
         timeout: Duration,
         retransmit: bool,
-    ) -> anyhow::Result<Ikev1Message> {
+    ) -> Result<Ikev1Message> {
         if let Some(index) = self.pending.iter().position(|m| expected.matches(m))
             && let Some(message) = self.pending.remove(index)
         {
@@ -195,7 +200,7 @@ impl Ikev1Service {
             {
                 Ok(message) if expected.matches(&message) => return Ok(message),
                 Ok(message) => self.set_aside(message),
-                Err(e) if retransmit && e.is::<Elapsed>() && Instant::now() < deadline => {
+                Err(e) if retransmit && e.kind() == ErrorKind::Timeout && Instant::now() < deadline => {
                     retransmissions += 1;
                     debug!("No response in {:?}, retransmission {}", interval, retransmissions);
                     self.transport.retransmit().await?;
@@ -226,7 +231,7 @@ impl Ikev1Service {
 
     /// Returns a message the peer sent on its own, such as a Delete or a quick mode of its own, or `None`
     /// when none arrives in `timeout`. Over UDP these share the socket with the replies to our requests.
-    pub async fn poll_request(&mut self, timeout: Duration) -> anyhow::Result<Option<Ikev1Message>> {
+    pub async fn poll_request(&mut self, timeout: Duration) -> Result<Option<Ikev1Message>> {
         if let Some(message) = self.pending.pop_front() {
             return Ok(Some(message));
         }
@@ -234,12 +239,12 @@ impl Ikev1Service {
         match self.transport.receive(timeout).await {
             Ok(message) => Ok(Some(message)),
             // nothing to read is the normal case, not a failure
-            Err(e) if e.is::<Elapsed>() => Ok(None),
+            Err(e) if e.kind() == ErrorKind::Timeout => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    fn build_ike_sa(&self, lifetime: Duration) -> anyhow::Result<Ikev1Message> {
+    fn build_ike_sa(&self, lifetime: Duration) -> Result<Ikev1Message> {
         let mut transforms = Vec::new();
 
         for (alg, key_lengths) in [
@@ -330,13 +335,7 @@ impl Ikev1Service {
         })
     }
 
-    fn build_esp_sa(
-        &self,
-        spi: u32,
-        nonce: &[u8],
-        ipaddr: Ipv4Addr,
-        lifetime: Duration,
-    ) -> anyhow::Result<Ikev1Message> {
+    fn build_esp_sa(&self, spi: u32, nonce: &[u8], ipaddr: Ipv4Addr, lifetime: Duration) -> Result<Ikev1Message> {
         let mut transforms = Vec::new();
 
         for (transform_id, key_lengths) in [
@@ -429,7 +428,7 @@ impl Ikev1Service {
         Ok(message)
     }
 
-    fn build_delete_sa(&mut self) -> anyhow::Result<Ikev1Message> {
+    fn build_delete_sa(&mut self) -> Result<Ikev1Message> {
         let message_id = random();
 
         let delete_payload = Payload::Delete(DeletePayload {
@@ -455,7 +454,7 @@ impl Ikev1Service {
         })
     }
 
-    fn build_ke(&self, local_ip: Ipv4Addr, gateway_ip: Ipv4Addr) -> anyhow::Result<Ikev1Message> {
+    fn build_ke(&self, local_ip: Ipv4Addr, gateway_ip: Ipv4Addr) -> Result<Ikev1Message> {
         let ke = Payload::KeyExchange(self.session.initiator().public_key.as_ref().into());
         let nonce = Payload::Nonce(self.session.initiator().nonce.as_ref().into());
 
@@ -509,7 +508,7 @@ impl Ikev1Service {
         })
     }
 
-    fn build_id_protection(&self, identity_request: &IdentityRequest) -> anyhow::Result<Ikev1Message> {
+    fn build_id_protection(&self, identity_request: &IdentityRequest) -> Result<Ikev1Message> {
         let id_payload = if !self.session.hybrid_auth()
             && let Some(client_cert) = self.session.client_certificate()
         {
@@ -601,7 +600,7 @@ impl Ikev1Service {
         message_id: u32,
         attribute_type: ConfigAttributeType,
         data: Bytes,
-    ) -> anyhow::Result<Ikev1Message> {
+    ) -> Result<Ikev1Message> {
         let attrs_payload = Payload::Attributes(AttributesPayload {
             attributes_payload_type: AttributesPayloadType::Reply,
             identifier,
@@ -624,7 +623,7 @@ impl Ikev1Service {
         })
     }
 
-    fn build_ack_cfg(&self, identifier: u16, message_id: u32) -> anyhow::Result<Ikev1Message> {
+    fn build_ack_cfg(&self, identifier: u16, message_id: u32) -> Result<Ikev1Message> {
         let attrs_payload = Payload::Attributes(AttributesPayload {
             attributes_payload_type: AttributesPayloadType::Ack,
             identifier,
@@ -644,7 +643,7 @@ impl Ikev1Service {
         })
     }
 
-    fn build_om_cfg(&self, address: Option<Ipv4Net>, mac: Option<Bytes>) -> anyhow::Result<Ikev1Message> {
+    fn build_om_cfg(&self, address: Option<Ipv4Net>, mac: Option<Bytes>) -> Result<Ikev1Message> {
         let empty_attrs = [
             ConfigAttributeType::Ipv4Dns,
             ConfigAttributeType::AddressExpiry,
@@ -699,7 +698,8 @@ impl Ikev1Service {
         })
     }
 
-    pub fn make_hash_from_payloads(&self, message_id: u32, payloads: &[&Payload]) -> anyhow::Result<Payload> {
+    /// The HASH payload that authenticates `payloads` in a phase 2 message.
+    pub fn make_hash_from_payloads(&self, message_id: u32, payloads: &[&Payload]) -> Result<Payload> {
         Ok(Payload::Hash(BasicPayload::new(self.quick_hash(
             message_id,
             &[],
@@ -708,7 +708,7 @@ impl Ikev1Service {
     }
 
     /// RFC 2409 §5.5: prf(SKEYID_a, M-ID | prefix | payloads), each payload with its generic header.
-    fn quick_hash(&self, message_id: u32, prefix: &[u8], payloads: &[&Payload]) -> anyhow::Result<Bytes> {
+    fn quick_hash(&self, message_id: u32, prefix: &[u8], payloads: &[&Payload]) -> Result<Bytes> {
         let mut buf = BytesMut::new();
         for (i, payload) in payloads.iter().enumerate() {
             let data = payload.to_bytes();
@@ -726,7 +726,8 @@ impl Ikev1Service {
         )
     }
 
-    pub async fn do_sa_proposal(&mut self, lifetime: Duration) -> anyhow::Result<SaProposal> {
+    /// The first exchange of main mode: agrees on the algorithms of the IKE SA, which is to last for `lifetime`.
+    pub async fn do_sa_proposal(&mut self, lifetime: Duration) -> Result<SaProposal> {
         debug!("Begin SA proposal");
 
         let request = self.build_ike_sa(lifetime)?;
@@ -739,7 +740,9 @@ impl Ikev1Service {
         Ok(proposal)
     }
 
-    pub async fn send_sa_proposal(&mut self, message: Ikev1Message) -> anyhow::Result<(SaProposal, Ikev1Message)> {
+    /// Sends an SA payload of the caller's own making, such as to find out what a gateway supports. Returns what the
+    /// gateway chose along with its whole answer. The session is not changed.
+    pub async fn send_sa_proposal(&mut self, message: Ikev1Message) -> Result<(SaProposal, Ikev1Message)> {
         let sa_bytes = message.payloads[0].to_bytes();
 
         let response = self
@@ -841,7 +844,9 @@ impl Ikev1Service {
         Ok((proposal, response))
     }
 
-    pub async fn do_key_exchange(&mut self, local_ip: Ipv4Addr, gateway_ip: Ipv4Addr) -> anyhow::Result<()> {
+    /// The second exchange of main mode: Diffie-Hellman, after which the session has its keys. The addresses go in
+    /// the NAT detection payloads.
+    pub async fn do_key_exchange(&mut self, local_ip: Ipv4Addr, gateway_ip: Ipv4Addr) -> Result<()> {
         debug!("Begin key exchange");
 
         let request = self.build_ke(local_ip, gateway_ip)?;
@@ -875,14 +880,13 @@ impl Ikev1Service {
         self.session.init_from_ke(public_key_r, nonce_r)?;
 
         trace!("SPI_i: {:016x}", self.session.initiator_spi());
-        trace!("SKEYID_e: {}", hex::encode(&self.session.session_keys().skeyid_e));
 
         debug!("End key exchange");
 
         Ok(())
     }
 
-    async fn get_auth_attributes(&mut self) -> anyhow::Result<(AttributesPayload, u32)> {
+    async fn get_auth_attributes(&mut self) -> Result<(AttributesPayload, u32)> {
         let attr_response = self
             .receive_expected(Expected::Transaction, self.socket_timeout, false)
             .await?;
@@ -894,10 +898,13 @@ impl Ikev1Service {
         Ok((get_attributes_payload(attr_response)?, message_id))
     }
 
+    /// The last exchange of main mode: identifies both sides and verifies the gateway's signature and certificate.
+    ///
+    /// Returns the Message ID and, if the request has `with_mfa`, the gateway's first question.
     pub async fn do_identity_protection(
         &mut self,
         identity_request: IdentityRequest,
-    ) -> anyhow::Result<(Option<AttributesPayload>, u32)> {
+    ) -> Result<(Option<AttributesPayload>, u32)> {
         debug!("Begin identity protection");
 
         let request = self.build_id_protection(&identity_request)?;
@@ -926,7 +933,7 @@ impl Ikev1Service {
             .collect::<Vec<_>>();
 
         let (Some(signature), Some(id), [cert, ..]) = (signature, id, &certs[..]) else {
-            anyhow::bail!("Incomplete ID payload received!");
+            bail!("Incomplete ID payload received!");
         };
 
         validate_peer_certificates(
@@ -945,7 +952,9 @@ impl Ikev1Service {
 
         let data = id.to_bytes();
         let hash = self.session.hash_id_r(&data)?;
-        self.session().verify_signature(&hash, &signature, cert)?;
+        self.session()
+            .verify_signature(&hash, &signature, cert)
+            .map_err(|e| e.with_kind(ErrorKind::Authentication))?;
 
         debug!("ID payload signature verification succeeded!");
 
@@ -962,6 +971,9 @@ impl Ikev1Service {
         result
     }
 
+    /// Answers a question of the gateway, such as with a password, and returns the next one or the outcome with its
+    /// Message ID. `identifier` and `message_id` are those of the question. `timeout` allows for a user who has to
+    /// approve the login elsewhere.
     pub async fn send_attribute(
         &mut self,
         identifier: u16,
@@ -969,7 +981,7 @@ impl Ikev1Service {
         attribute_type: ConfigAttributeType,
         data: Bytes,
         timeout: Option<Duration>,
-    ) -> anyhow::Result<(AttributesPayload, u32)> {
+    ) -> Result<(AttributesPayload, u32)> {
         debug!(
             "Sending auth attribute: {:?}, timeout: {:?} seconds",
             attribute_type,
@@ -981,11 +993,12 @@ impl Ikev1Service {
         self.send_attribute_message(request, timeout).await
     }
 
+    /// As [`Ikev1Service::send_attribute`], with a message of the caller's own making.
     pub async fn send_attribute_message(
         &mut self,
         message: Ikev1Message,
         timeout: Option<Duration>,
-    ) -> anyhow::Result<(AttributesPayload, u32)> {
+    ) -> Result<(AttributesPayload, u32)> {
         // Not retransmitted: how the gateway treats a repeated factor, e.g. an OTP already spent, while it
         // waits for the user to approve the login has not been observed.
         let response = self
@@ -1006,20 +1019,20 @@ impl Ikev1Service {
         Ok((config, message_id))
     }
 
-    pub async fn send_ack_response(&mut self, identifier: u16, message_id: u32) -> anyhow::Result<()> {
+    /// Acknowledges the outcome of the authentication, whose `identifier` and `message_id` these are.
+    pub async fn send_ack_response(&mut self, identifier: u16, message_id: u32) -> Result<()> {
         debug!("Sending ACK response");
         self.send_ack_message(self.build_ack_cfg(identifier, message_id)?).await
     }
 
-    pub async fn send_ack_message(&mut self, msg: Ikev1Message) -> anyhow::Result<()> {
+    /// As [`Ikev1Service::send_ack_response`], with a message of the caller's own making.
+    pub async fn send_ack_message(&mut self, msg: Ikev1Message) -> Result<()> {
         self.transport.send(&msg).await
     }
 
-    pub async fn send_om_request(
-        &mut self,
-        address: Option<Ipv4Net>,
-        mac: Option<Bytes>,
-    ) -> anyhow::Result<AttributesPayload> {
+    /// Asks for an address and the configuration that goes with it. With `address` it asks for that one, as to keep
+    /// it in a new session. `mac` is a hardware address to identify the client by, random if not given.
+    pub async fn send_om_request(&mut self, address: Option<Ipv4Net>, mac: Option<Bytes>) -> Result<AttributesPayload> {
         debug!("Begin sending OM request");
 
         let request = self.build_om_cfg(address, mac)?;
@@ -1031,11 +1044,9 @@ impl Ikev1Service {
         get_attributes_payload(response)
     }
 
-    pub async fn do_esp_proposal(
-        &mut self,
-        ipaddr: Ipv4Addr,
-        lifetime: Duration,
-    ) -> anyhow::Result<Vec<DataAttribute>> {
+    /// Quick mode: agrees on a child SA for `ipaddr`, our address in the tunnel, and installs its keys in the
+    /// session. Run it again to replace the child SA. Returns the attributes the gateway chose.
+    pub async fn do_esp_proposal(&mut self, ipaddr: Ipv4Addr, lifetime: Duration) -> Result<Vec<DataAttribute>> {
         let spi_i: u32 = random();
         let nonce_i = Bytes::copy_from_slice(&random::<[u8; 32]>());
 
@@ -1133,14 +1144,10 @@ impl Ikev1Service {
         let esp_out = self.session.esp_out();
 
         trace!("IN  SPI : {:08x}", esp_in.spi);
-        trace!("IN  ENC : {}", hex::encode(&esp_in.sk_e));
-        trace!("IN  AUTH: {}", hex::encode(&esp_in.sk_a));
         trace!("IN  KEYL: {}", esp_in.sk_e.len());
         trace!("IN  EALG: {:?}", esp_in.cipher);
         trace!("IN  AALG: {:?}", esp_in.auth);
         trace!("OUT SPI : {:08x}", esp_out.spi);
-        trace!("OUT ENC : {}", hex::encode(&esp_out.sk_e));
-        trace!("OUT AUTH: {}", hex::encode(&esp_out.sk_a));
         trace!("OUT KEYL: {}", esp_out.sk_e.len());
         trace!("OUT EALG: {:?}", esp_out.cipher);
         trace!("OUT AALG: {:?}", esp_out.auth);
@@ -1152,8 +1159,8 @@ impl Ikev1Service {
 
     /// Answers a quick mode the peer started to replace the child SA (RFC 2409 §5.5), returning the
     /// attributes of the transform taken from its proposal.
-    pub async fn respond_esp_proposal(&mut self, request: Ikev1Message) -> anyhow::Result<Vec<DataAttribute>> {
-        anyhow::ensure!(
+    pub async fn respond_esp_proposal(&mut self, request: Ikev1Message) -> Result<Vec<DataAttribute>> {
+        ensure!(
             request.exchange_type == ExchangeType::Quick,
             "Not a quick mode request: {:?}",
             request.exchange_type
@@ -1165,12 +1172,12 @@ impl Ikev1Service {
         let mut payloads = request.payloads.into_iter();
 
         let Some(Payload::Hash(hash_i)) = payloads.next() else {
-            anyhow::bail!("No hash payload in quick mode request!");
+            bail!("No hash payload in quick mode request!");
         };
 
         let payloads = payloads.collect::<Vec<_>>();
         let expected_hash = self.quick_hash(message_id, &[], &payloads.iter().collect::<Vec<_>>())?;
-        anyhow::ensure!(expected_hash == hash_i.data, "Invalid hash in quick mode request!");
+        ensure!(expected_hash == hash_i.data, "Invalid hash in quick mode request!");
 
         let mut sa = None;
         let mut nonce_i = None;
@@ -1181,7 +1188,7 @@ impl Ikev1Service {
                 Payload::SecurityAssociation(payload) => sa = Some(payload),
                 Payload::Nonce(payload) => nonce_i = Some(payload.data),
                 Payload::Identification(payload) => ids.push(Payload::Identification(payload)),
-                Payload::KeyExchange(_) => anyhow::bail!("PFS in quick mode is not supported!"),
+                Payload::KeyExchange(_) => bail!("PFS in quick mode is not supported!"),
                 _ => {}
             }
         }
@@ -1262,7 +1269,7 @@ impl Ikev1Service {
             self.session.session_keys().skeyid_a.as_ref(),
             &[&[0], message_id.to_be_bytes().as_slice(), &nonce_i, &nonce_r],
         )?;
-        anyhow::ensure!(expected_hash == hash_3, "Invalid hash in quick mode confirmation!");
+        ensure!(expected_hash == hash_3, "Invalid hash in quick mode confirmation!");
 
         self.session.init_from_qm(EspProposal {
             spi_i,
@@ -1280,7 +1287,8 @@ impl Ikev1Service {
         Ok(transform.attributes)
     }
 
-    pub async fn delete_sa(&mut self) -> anyhow::Result<()> {
+    /// Tells the gateway that the IKE SA is gone, without waiting for an answer, and disconnects.
+    pub async fn delete_sa(&mut self) -> Result<()> {
         let request = self.build_delete_sa()?;
 
         self.transport.send(&request).await?;
@@ -1334,7 +1342,7 @@ mod tests {
 
     #[async_trait]
     impl IsakmpTransport<Ikev1Message> for ScriptedTransport {
-        async fn send(&mut self, message: &Ikev1Message) -> anyhow::Result<()> {
+        async fn send(&mut self, message: &Ikev1Message) -> Result<()> {
             self.script.sent.lock().unwrap().push(message.clone());
             let reply = self.script.peer.lock().unwrap().as_ref().and_then(|peer| peer(message));
             if let Some(reply) = reply {
@@ -1343,7 +1351,7 @@ mod tests {
             Ok(())
         }
 
-        async fn receive(&mut self, timeout: Duration) -> anyhow::Result<Ikev1Message> {
+        async fn receive(&mut self, timeout: Duration) -> Result<Ikev1Message> {
             let arrival = self.script.arrivals.lock().unwrap().pop_front();
             match arrival {
                 Some(Some(message)) => Ok(message),
@@ -1351,7 +1359,7 @@ mod tests {
             }
         }
 
-        async fn retransmit(&mut self) -> anyhow::Result<()> {
+        async fn retransmit(&mut self) -> Result<()> {
             *self.script.retransmissions.lock().unwrap() += 1;
             Ok(())
         }
@@ -1409,7 +1417,7 @@ mod tests {
 
         let error = service.request(&message(ExchangeType::Quick, 7), QM).await.unwrap_err();
 
-        assert!(error.is::<Elapsed>());
+        assert!(error.kind() == ErrorKind::Timeout);
         assert_eq!(script.retransmissions(), 3);
         assert_eq!(started.elapsed(), DEFAULT_TIMEOUT);
     }
@@ -1421,7 +1429,7 @@ mod tests {
 
         let error = service.request(&message(ExchangeType::Quick, 7), QM).await.unwrap_err();
 
-        assert!(error.is::<Elapsed>());
+        assert!(error.kind() == ErrorKind::Timeout);
         assert_eq!(script.retransmissions(), 0);
     }
 
@@ -1435,7 +1443,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(error.is::<Elapsed>());
+        assert!(error.kind() == ErrorKind::Timeout);
         assert_eq!(script.retransmissions(), 0);
     }
 

@@ -1,9 +1,11 @@
+//! The IKEv1 message and its checks.
+
 use std::io::Cursor;
 
-use anyhow::Context;
 use byteorder::{BigEndian, ReadBytesExt};
 
 use crate::{
+    error::{Context, ErrorKind, Result},
     ikev1::{
         model::{ExchangeType, IsakmpFlags, NotifyMessageType, PayloadType},
         payload::Payload,
@@ -18,14 +20,22 @@ const NOTIFY_CONNECTED: u16 = 31;
 const NOTIFY_RESPONDER_LIFETIME: u16 = 37;
 const NOTIFY_CHECKPOINT_SPECIFIC: u16 = 9101;
 
+/// An IKEv1 message (RFC 2408 §3.1), decrypted.
 #[derive(Debug, Clone)]
 pub struct Ikev1Message {
+    /// The initiator's cookie.
     pub initiator_spi: u64,
+    /// The responder's cookie, 0 in the first message.
     pub responder_spi: u64,
+    /// Major and minor version, [`IKEV1_VERSION`].
     pub version: u8,
+    /// The exchange the message is part of.
     pub exchange_type: ExchangeType,
+    /// The header flags.
     pub flags: IsakmpFlags,
+    /// 0 in main mode, and otherwise a random number that names the exchange.
     pub message_id: u32,
+    /// The payloads in order.
     pub payloads: Vec<Payload>,
 }
 
@@ -37,9 +47,9 @@ impl Ikev1Message {
     ///
     /// Anything can arrive on the IKE port, e.g. a stray datagram on UDP 4500, and must be rejected
     /// here rather than fail deep inside the decoder.
-    pub fn validate(data: &[u8]) -> anyhow::Result<()> {
+    pub fn validate(data: &[u8]) -> Result<()> {
         if data.len() < ISAKMP_HEADER_LEN {
-            anyhow::bail!("IKEv1 message shorter than its header: {} bytes", data.len());
+            bail!("IKEv1 message shorter than its header: {} bytes", data.len());
         }
 
         let mut reader = Cursor::new(&data[16..]);
@@ -51,17 +61,17 @@ impl Ikev1Message {
         let length = reader.read_u32::<BigEndian>()? as usize;
 
         if version >> 4 != IKEV1_VERSION >> 4 {
-            anyhow::bail!("Not an IKEv1 message: version {:#04x}", version);
+            bail!("Not an IKEv1 message: version {:#04x}", version);
         }
         if length != data.len() {
-            anyhow::bail!("IKEv1 message claims {} bytes, got {}", length, data.len());
+            bail!("IKEv1 message claims {} bytes, got {}", length, data.len());
         }
 
         let body = &data[ISAKMP_HEADER_LEN..];
 
         if flags.contains(IsakmpFlags::ENCRYPTION) {
             if body.is_empty() {
-                anyhow::bail!("Encrypted IKEv1 message has no body");
+                bail!("Encrypted IKEv1 message has no body");
             }
             return Ok(());
         }
@@ -73,14 +83,14 @@ impl Ikev1Message {
                 .context("IKEv1 payload header outside the message")?;
             let payload_len = u16::from_be_bytes([header[2], header[3]]) as usize;
             if payload_len < PAYLOAD_HEADER_LEN || offset + payload_len > body.len() {
-                anyhow::bail!("IKEv1 payload length {} outside the message", payload_len);
+                bail!("IKEv1 payload length {} outside the message", payload_len);
             }
             next_payload = header[0];
             offset += payload_len;
         }
 
         if offset != body.len() {
-            anyhow::bail!("{} bytes after the last IKEv1 payload", body.len() - offset);
+            bail!("{} bytes after the last IKEv1 payload", body.len() - offset);
         }
 
         Ok(())
@@ -96,7 +106,7 @@ impl Ikev1Message {
 }
 
 impl CheckInformational for Ikev1Message {
-    fn check_informational(&self) -> anyhow::Result<()> {
+    fn check_informational(&self) -> Result<()> {
         if self.exchange_type != ExchangeType::Informational {
             return Ok(());
         }
@@ -107,9 +117,14 @@ impl CheckInformational for Ikev1Message {
                     notify.message_type,
                     NotifyMessageType::Other(NOTIFY_CONNECTED | NOTIFY_RESPONDER_LIFETIME | NOTIFY_CHECKPOINT_SPECIFIC)
                 ) {
-                    anyhow::bail!(String::from_utf8_lossy(&notify.data).into_owned());
+                    bail!(Rejected, "{}", String::from_utf8_lossy(&notify.data));
                 } else if notify.message_type < NOTIFY_CONNECTED.into() {
-                    anyhow::bail!("IKE notify error {:?}", notify.message_type);
+                    let kind = match notify.message_type {
+                        NotifyMessageType::AuthenticationFailed => ErrorKind::Authentication,
+                        NotifyMessageType::NoProposalChosen => ErrorKind::NoProposal,
+                        _ => ErrorKind::Rejected,
+                    };
+                    return Err(err!("IKE notify error {:?}", notify.message_type).with_kind(kind));
                 }
             }
         }

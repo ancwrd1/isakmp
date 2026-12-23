@@ -1,10 +1,11 @@
+//! The state and the key schedule of an IKEv1 session.
+
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime},
 };
 
-use anyhow::{Context, anyhow};
 use bytes::Bytes;
 use rand::random;
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,7 @@ use tracing::warn;
 use crate::{
     certs::ClientCertificate,
     crypto::{CipherType, Crypto, DigestType, GroupType},
+    error::{Context, Error, ErrorKind, Result},
     ikev1::{codec::Ikev1Codec, message::Ikev1Message, model::*},
     message::IsakmpMessageCodec,
     model::{EspCryptMaterial, Identity},
@@ -27,18 +29,28 @@ const MAX_RECEIVED_HASHES: usize = 1000;
 /// (`SK_d`, `SK_a{i,r}`, `SK_e{i,r}`, `SK_p{i,r}`) and gets its own type.
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct SessionKeys {
+    /// The Diffie-Hellman shared secret.
     pub shared_secret: Bytes,
+    /// `SKEYID`, which the others and the authentication hashes derive from.
     pub skeyid: Bytes,
+    /// `SKEYID_d`, which the keys of child SAs derive from.
     pub skeyid_d: Bytes,
+    /// `SKEYID_a`, which authenticates messages.
     pub skeyid_a: Bytes,
+    /// The encryption key, derived from `SKEYID_e`.
     pub skeyid_e: Bytes,
 }
 
+/// The state of an IKEv1 SA and its child SA. Clones share it.
+///
+/// The methods here run the key schedule, and [`Ikev1Service`](crate::ikev1::service::Ikev1Service) calls them in
+/// turn. For the outcome see [`IsakmpSession`].
 #[derive(Clone)]
 pub struct Ikev1Session(Arc<Mutex<Ikev1SessionImpl>>);
 
 impl Ikev1Session {
-    pub fn new(identity: Identity, session_type: SessionType) -> anyhow::Result<Self> {
+    /// A new session with random cookies and nonces, and the certificate that `identity` names.
+    pub fn new(identity: Identity, session_type: SessionType) -> Result<Self> {
         Ok(Self(Arc::new(Mutex::new(Ikev1SessionImpl::new(
             identity,
             session_type,
@@ -49,23 +61,28 @@ impl Ikev1Session {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn init_from_sa(&self, proposal: SaProposal) -> anyhow::Result<()> {
+    /// Takes up the algorithms the gateway chose.
+    pub fn init_from_sa(&self, proposal: SaProposal) -> Result<()> {
         self.inner().init_from_sa(proposal)
     }
 
-    pub fn init_from_ke(&self, public_key_r: Bytes, nonce_r: Bytes) -> anyhow::Result<()> {
+    /// Derives the session keys from the gateway's public key and nonce.
+    pub fn init_from_ke(&self, public_key_r: Bytes, nonce_r: Bytes) -> Result<()> {
         self.inner().init_from_ke(public_key_r, nonce_r)
     }
 
-    pub fn init_from_qm(&self, proposal: EspProposal) -> anyhow::Result<()> {
+    /// Derives the keys of a child SA and installs them as [`IsakmpSession::esp_in`] and [`IsakmpSession::esp_out`].
+    pub fn init_from_qm(&self, proposal: EspProposal) -> Result<()> {
         self.inner().init_from_qm(proposal)
     }
 
-    pub fn encrypt_and_set_iv(&self, data: &[u8], id: u32) -> anyhow::Result<Bytes> {
+    /// Encrypts a message and keeps its last block as the IV of the next one with the same Message ID.
+    pub fn encrypt_and_set_iv(&self, data: &[u8], id: u32) -> Result<Bytes> {
         self.inner().encrypt_and_set_iv(data, id)
     }
 
-    pub fn decrypt_and_set_iv(&self, data: &[u8], id: u32) -> anyhow::Result<Bytes> {
+    /// Decrypts a message and keeps its last block as the IV of the next one with the same Message ID.
+    pub fn decrypt_and_set_iv(&self, data: &[u8], id: u32) -> Result<Bytes> {
         self.inner().decrypt_and_set_iv(data, id)
     }
 
@@ -86,38 +103,47 @@ impl Ikev1Session {
         self.inner().phase1_complete
     }
 
+    /// The block size of the cipher in bytes.
     pub fn cipher_block_size(&self) -> usize {
         self.inner().cipher_block_size()
     }
 
-    pub fn validate_message(&self, data: &[u8]) -> anyhow::Result<bool> {
+    /// Records a received message. Returns `false` if it has been received before.
+    pub fn validate_message(&self, data: &[u8]) -> Result<bool> {
         self.inner().validate_message(data)
     }
 
-    pub fn hash(&self, data: &[&[u8]]) -> anyhow::Result<Bytes> {
+    /// The negotiated hash over the concatenation of `data`.
+    pub fn hash(&self, data: &[&[u8]]) -> Result<Bytes> {
         self.inner().hash(data)
     }
 
-    pub fn hash_id_i(&self, data: &[u8]) -> anyhow::Result<Bytes> {
+    /// `HASH_I` (RFC 2409 §5) for the body of our ID payload.
+    pub fn hash_id_i(&self, data: &[u8]) -> Result<Bytes> {
         self.inner().hash_id_i(data)
     }
 
-    pub fn hash_id_r(&self, data: &[u8]) -> anyhow::Result<Bytes> {
+    /// `HASH_R` (RFC 2409 §5) for the body of the gateway's ID payload.
+    pub fn hash_id_r(&self, data: &[u8]) -> Result<Bytes> {
         self.inner().hash_id_r(data)
     }
 
-    pub fn verify_signature(&self, hash: &[u8], signature: &[u8], cert: &[u8]) -> anyhow::Result<()> {
+    /// Verifies the signature of `hash` with the key in a DER certificate.
+    pub fn verify_signature(&self, hash: &[u8], signature: &[u8], cert: &[u8]) -> Result<()> {
         self.inner().verify_signature(hash, signature, cert)
     }
 
-    pub fn prf(&self, key: &[u8], data: &[&[u8]]) -> anyhow::Result<Bytes> {
+    /// The negotiated PRF over the concatenation of `data`.
+    pub fn prf(&self, key: &[u8], data: &[&[u8]]) -> Result<Bytes> {
         self.inner().prf(key, data)
     }
 
+    /// The keys of the IKE SA, empty before the key exchange.
     pub fn session_keys(&self) -> Arc<SessionKeys> {
         self.inner().session_keys()
     }
 
+    /// Whether the client certificate is for the machine, and the user still has to log in.
     pub fn hybrid_auth(&self) -> bool {
         self.inner().hybrid_auth
     }
@@ -146,11 +172,11 @@ impl IsakmpSession for Ikev1Session {
         self.inner().client_certificate()
     }
 
-    fn load(&self, data: &[u8]) -> anyhow::Result<OfficeMode> {
+    fn load(&self, data: &[u8]) -> Result<Option<OfficeMode>> {
         self.inner().load(data)
     }
 
-    fn save(&self, office_mode: &OfficeMode) -> anyhow::Result<Vec<u8>> {
+    fn save(&self, office_mode: Option<&OfficeMode>) -> Result<Vec<u8>> {
         self.inner().save(office_mode)
     }
 
@@ -175,7 +201,8 @@ struct Ikev1SessionStore {
     iv: HashMap<u32, Bytes>,
     sa_bytes: Bytes,
     received_hashes: VecDeque<Bytes>,
-    office_mode: OfficeMode,
+    // a nil where there is none; an address reads as it did before this was optional
+    office_mode: Option<OfficeMode>,
     digest_type: DigestType,
     cipher_type: CipherType,
     group_type: GroupType,
@@ -202,7 +229,7 @@ struct Ikev1SessionImpl {
 }
 
 impl Ikev1SessionImpl {
-    fn new(identity: Identity, session_type: SessionType) -> anyhow::Result<Self> {
+    fn new(identity: Identity, session_type: SessionType) -> Result<Self> {
         let (hybrid_auth, client_cert) = crate::certs::load_identity(identity)?;
 
         let crypto = Crypto::with_parameters(DigestType::Sha256, CipherType::Aes256Cbc, GroupType::Oakley2)?;
@@ -235,11 +262,14 @@ impl Ikev1SessionImpl {
             esp_in: Arc::default(),
             esp_out: Arc::default(),
             lifetime: Duration::default(),
-            timestamp: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs(),
+            timestamp: SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?
+                .as_secs(),
         })
     }
 
-    fn gen_esp_material(&mut self, spi: u32, proposal: &EspProposal) -> anyhow::Result<EspCryptMaterial> {
+    fn gen_esp_material(&mut self, spi: u32, proposal: &EspProposal) -> Result<EspCryptMaterial> {
         let key_length = proposal.key_len;
         let keymat_len = key_length + proposal.auth_alg.key_len();
 
@@ -271,7 +301,7 @@ impl Ikev1SessionImpl {
         })
     }
 
-    fn retrieve_iv(&mut self, message_id: u32) -> anyhow::Result<Bytes> {
+    fn retrieve_iv(&mut self, message_id: u32) -> Result<Bytes> {
         let zero_iv = self.iv.get(&0).context("Session IV not initialized")?.clone();
 
         Ok(self
@@ -285,7 +315,7 @@ impl Ikev1SessionImpl {
             .clone())
     }
 
-    fn init_from_sa(&mut self, proposal: SaProposal) -> anyhow::Result<()> {
+    fn init_from_sa(&mut self, proposal: SaProposal) -> Result<()> {
         self.sa_bytes = proposal.sa_bytes;
         self.lifetime = proposal.lifetime;
 
@@ -295,7 +325,7 @@ impl Ikev1SessionImpl {
             IkeHashAlgorithm::Sha256 => DigestType::Sha256,
             IkeHashAlgorithm::Sha384 => DigestType::Sha384,
             IkeHashAlgorithm::Sha512 => DigestType::Sha512,
-            _ => return Err(anyhow!("Unsupported hash algorithm: {:?}", proposal.hash_alg)),
+            _ => return Err(err!("Unsupported hash algorithm: {:?}", proposal.hash_alg)),
         };
 
         if digest.is_deprecated() {
@@ -307,7 +337,7 @@ impl Ikev1SessionImpl {
         let group = match proposal.group {
             IkeGroupDescription::Oakley2 => GroupType::Oakley2,
             IkeGroupDescription::Oakley14 => GroupType::Oakley14,
-            IkeGroupDescription::Other(_) => return Err(anyhow!("Unsupported group: {:?}", proposal.group)),
+            IkeGroupDescription::Other(_) => return Err(err!("Unsupported group: {:?}", proposal.group)),
         };
 
         self.crypto = Crypto::with_parameters(digest, cipher, group)?;
@@ -342,7 +372,7 @@ impl Ikev1SessionImpl {
         Ok(())
     }
 
-    fn init_from_ke(&mut self, public_key_r: Bytes, nonce_r: Bytes) -> anyhow::Result<()> {
+    fn init_from_ke(&mut self, public_key_r: Bytes, nonce_r: Bytes) -> Result<()> {
         let key = match self.session_type {
             SessionType::Initiator => {
                 self.responder = Arc::new(EndpointData {
@@ -433,7 +463,7 @@ impl Ikev1SessionImpl {
         Ok(())
     }
 
-    fn init_from_qm(&mut self, proposal: EspProposal) -> anyhow::Result<()> {
+    fn init_from_qm(&mut self, proposal: EspProposal) -> Result<()> {
         let (local_spi, local_nonce, peer_spi, peer_nonce) = if proposal.peer_initiated {
             (proposal.spi_r, &proposal.nonce_r, proposal.spi_i, &proposal.nonce_i)
         } else {
@@ -458,7 +488,7 @@ impl Ikev1SessionImpl {
         Ok(())
     }
 
-    fn encrypt_and_set_iv(&mut self, data: &[u8], id: u32) -> anyhow::Result<Bytes> {
+    fn encrypt_and_set_iv(&mut self, data: &[u8], id: u32) -> Result<Bytes> {
         let iv = self.retrieve_iv(id)?;
 
         let encrypted = self.crypto.encrypt(&self.session_keys.skeyid_e, data, &iv)?;
@@ -471,7 +501,7 @@ impl Ikev1SessionImpl {
         Ok(encrypted)
     }
 
-    fn decrypt_and_set_iv(&mut self, data: &[u8], id: u32) -> anyhow::Result<Bytes> {
+    fn decrypt_and_set_iv(&mut self, data: &[u8], id: u32) -> Result<Bytes> {
         let iv = self.retrieve_iv(id)?;
 
         let decrypted = self.crypto.decrypt(&self.session_keys.skeyid_e, data, &iv)?;
@@ -489,7 +519,7 @@ impl Ikev1SessionImpl {
         self.crypto.block_size()
     }
 
-    fn validate_message(&mut self, data: &[u8]) -> anyhow::Result<bool> {
+    fn validate_message(&mut self, data: &[u8]) -> Result<bool> {
         let hash = self.hash(&[data])?;
         if self.received_hashes.contains(&hash) {
             return Ok(false);
@@ -501,11 +531,11 @@ impl Ikev1SessionImpl {
         Ok(true)
     }
 
-    fn hash(&self, data: &[&[u8]]) -> anyhow::Result<Bytes> {
+    fn hash(&self, data: &[&[u8]]) -> Result<Bytes> {
         self.crypto.hash(data)
     }
 
-    fn hash_id_i(&self, data: &[u8]) -> anyhow::Result<Bytes> {
+    fn hash_id_i(&self, data: &[u8]) -> Result<Bytes> {
         // RFC2409: HASH_I = prf(SKEYID, g^xi | g^xr | CKY-I | CKY-R | SAi_b | IDii_b )
         self.crypto.prf(
             &self.session_keys.skeyid,
@@ -520,7 +550,7 @@ impl Ikev1SessionImpl {
         )
     }
 
-    fn hash_id_r(&self, data: &[u8]) -> anyhow::Result<Bytes> {
+    fn hash_id_r(&self, data: &[u8]) -> Result<Bytes> {
         // RFC2409: HASH_R = prf(SKEYID, g^xr | g^xi | CKY-R | CKY-I | SAi_b | IDir_b )
         self.crypto.prf(
             &self.session_keys.skeyid,
@@ -535,11 +565,11 @@ impl Ikev1SessionImpl {
         )
     }
 
-    fn verify_signature(&self, hash: &[u8], signature: &[u8], cert: &[u8]) -> anyhow::Result<()> {
+    fn verify_signature(&self, hash: &[u8], signature: &[u8], cert: &[u8]) -> Result<()> {
         self.crypto.verify_signature(hash, signature, cert)
     }
 
-    fn prf(&self, key: &[u8], data: &[&[u8]]) -> anyhow::Result<Bytes> {
+    fn prf(&self, key: &[u8], data: &[&[u8]]) -> Result<Bytes> {
         self.crypto.prf(key, data)
     }
 
@@ -567,7 +597,7 @@ impl Ikev1SessionImpl {
         self.session_keys.clone()
     }
 
-    fn load(&mut self, data: &[u8]) -> anyhow::Result<OfficeMode> {
+    fn load(&mut self, data: &[u8]) -> Result<Option<OfficeMode>> {
         let store = rmp_serde::from_slice::<Ikev1SessionStore>(data)?;
 
         self.initiator = store.initiator;
@@ -585,7 +615,7 @@ impl Ikev1SessionImpl {
         Ok(store.office_mode)
     }
 
-    fn save(&self, office_mode: &OfficeMode) -> anyhow::Result<Vec<u8>> {
+    fn save(&self, office_mode: Option<&OfficeMode>) -> Result<Vec<u8>> {
         let store = Ikev1SessionStore {
             initiator: self.initiator.clone(),
             responder: self.responder.clone(),
@@ -593,7 +623,7 @@ impl Ikev1SessionImpl {
             iv: self.iv.clone(),
             sa_bytes: self.sa_bytes.clone(),
             received_hashes: self.received_hashes.clone(),
-            office_mode: office_mode.clone(),
+            office_mode: office_mode.cloned(),
             digest_type: self.crypto.digest_type(),
             cipher_type: self.crypto.cipher_type(),
             group_type: self.crypto.group_type(),
@@ -681,10 +711,10 @@ mod tests {
     #[test]
     fn test_save_load_roundtrip() {
         let session = default_session();
-        let saved = session.save(&office_mode()).unwrap();
+        let saved = session.save(Some(&office_mode())).unwrap();
 
         let loaded = Ikev1Session::new(Identity::None, SessionType::Initiator).unwrap();
-        let restored = loaded.load(&saved).unwrap();
+        let restored = loaded.load(&saved).unwrap().unwrap();
 
         let om = office_mode();
         assert_eq!(restored.ccc_session, om.ccc_session);
@@ -724,7 +754,7 @@ mod tests {
             IkeGroupDescription::Oakley14,
             GroupType::Oakley14,
         );
-        let saved = session.save(&office_mode()).unwrap();
+        let saved = session.save(Some(&office_mode())).unwrap();
 
         // the fresh session defaults to SHA256/AES256/Oakley2, so any match must come from the store
         let loaded = Ikev1Session::new(Identity::None, SessionType::Initiator).unwrap();
@@ -742,7 +772,7 @@ mod tests {
         let data = [7u8; 32];
 
         // saved with only the phase 1 zero IV in place
-        let saved_before = session.save(&office_mode()).unwrap();
+        let saved_before = session.save(Some(&office_mode())).unwrap();
 
         let encrypted = session.encrypt_and_set_iv(&data, 1).unwrap();
 
@@ -755,7 +785,7 @@ mod tests {
         );
 
         // saved after the IV of message 1 has been advanced by the encryption
-        let saved_after = session.save(&office_mode()).unwrap();
+        let saved_after = session.save(Some(&office_mode())).unwrap();
 
         let loaded_after = Ikev1Session::new(Identity::None, SessionType::Initiator).unwrap();
         loaded_after.load(&saved_after).unwrap();
@@ -780,7 +810,7 @@ mod tests {
         assert!(session.validate_message(b"first message").unwrap());
         assert!(!session.validate_message(b"first message").unwrap());
 
-        let saved = session.save(&office_mode()).unwrap();
+        let saved = session.save(Some(&office_mode())).unwrap();
 
         let loaded = Ikev1Session::new(Identity::None, SessionType::Initiator).unwrap();
         loaded.load(&saved).unwrap();
@@ -792,7 +822,7 @@ mod tests {
     #[test]
     fn test_load_restores_sa_bytes() {
         let session = default_session();
-        let saved = session.save(&office_mode()).unwrap();
+        let saved = session.save(Some(&office_mode())).unwrap();
 
         let loaded = Ikev1Session::new(Identity::None, SessionType::Initiator).unwrap();
         loaded.load(&saved).unwrap();
@@ -812,7 +842,7 @@ mod tests {
     #[test]
     fn test_load_rejects_truncated_data() {
         let session = default_session();
-        let saved = session.save(&office_mode()).unwrap();
+        let saved = session.save(Some(&office_mode())).unwrap();
 
         let loaded = Ikev1Session::new(Identity::None, SessionType::Initiator).unwrap();
         assert!(loaded.load(&saved[..saved.len() / 2]).is_err());
@@ -824,7 +854,7 @@ mod tests {
         let session = default_session();
         assert!(!session.esp_in().sk_e.is_empty());
 
-        let saved = session.save(&office_mode()).unwrap();
+        let saved = session.save(Some(&office_mode())).unwrap();
 
         let loaded = Ikev1Session::new(Identity::None, SessionType::Initiator).unwrap();
         loaded.load(&saved).unwrap();

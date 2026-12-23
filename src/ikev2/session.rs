@@ -5,7 +5,6 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use anyhow::Context;
 use bytes::{BufMut, Bytes, BytesMut};
 use rand::random;
 use secrecy::{ExposeSecret, SecretSlice};
@@ -15,6 +14,7 @@ use tracing::{debug, warn};
 use crate::{
     certs::ClientCertificate,
     crypto::{CipherType, Crypto, DigestType, GroupType, mac_eq},
+    error::{Context, Error, ErrorKind, Result},
     ikev2::{
         codec::{DirectionalKeys, Ikev2Codec, Ikev2Crypt},
         message::Ikev2Message,
@@ -65,26 +65,42 @@ const DEFAULT_GROUP: GroupType = GroupType::Oakley2;
 /// and `SK_p*` key the AUTH payloads.
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Ikev2SessionKeys {
+    /// The Diffie-Hellman shared secret, `g^ir`.
     pub shared_secret: Bytes,
+    /// `SKEYSEED`, which the others derive from.
     pub skeyseed: Bytes,
+    /// `SK_d`, which the keys of child SAs derive from.
     pub sk_d: Bytes,
+    /// The integrity key for messages of the original initiator, empty with an AEAD cipher.
     pub sk_ai: Bytes,
+    /// The integrity key for messages of the original responder, empty with an AEAD cipher.
     pub sk_ar: Bytes,
+    /// The encryption key for messages of the original initiator.
     pub sk_ei: Bytes,
+    /// The encryption key for messages of the original responder.
     pub sk_er: Bytes,
+    /// Goes into the initiator's AUTH payload.
     pub sk_pi: Bytes,
+    /// Goes into the responder's AUTH payload.
     pub sk_pr: Bytes,
 }
 
+/// The state of an IKEv2 SA and its child SA. Clones share it.
+///
+/// The methods here run the key schedule, and [`Ikev2Service`](crate::ikev2::service::Ikev2Service) calls them in
+/// turn. For the outcome see [`IsakmpSession`].
 #[derive(Clone)]
 pub struct Ikev2Session(Arc<Mutex<Ikev2SessionImpl>>);
 
 impl Ikev2Session {
-    pub fn new(identity: Identity, session_type: SessionType) -> anyhow::Result<Self> {
+    /// A new session with a random SPI and nonce, and the credentials that `identity` names. The service picks the
+    /// group for the key exchange.
+    pub fn new(identity: Identity, session_type: SessionType) -> Result<Self> {
         Self::with_dh_group(identity, session_type, DEFAULT_GROUP)
     }
 
-    pub fn with_dh_group(identity: Identity, session_type: SessionType, group: GroupType) -> anyhow::Result<Self> {
+    /// As [`Ikev2Session::new`], with a key pair for the given group.
+    pub fn with_dh_group(identity: Identity, session_type: SessionType, group: GroupType) -> Result<Self> {
         Ok(Self(Arc::new(Mutex::new(Ikev2SessionImpl::new(
             identity,
             session_type,
@@ -96,26 +112,32 @@ impl Ikev2Session {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether we are the initiator of the current IKE SA. A rekey by the peer makes us its responder.
     pub fn session_type(&self) -> SessionType {
         self.inner().session_type
     }
 
+    /// Whether the client certificate is for the machine, and the user still has to log in.
     pub fn hybrid_auth(&self) -> bool {
         self.inner().hybrid_auth
     }
 
+    /// Whether a pre-shared key authenticates both sides.
     pub fn has_pre_shared_key(&self) -> bool {
         self.inner().pre_shared_key.is_some()
     }
 
+    /// The group of the key exchange.
     pub fn dh_group(&self) -> GroupType {
         self.inner().crypto.group_type()
     }
 
-    pub fn set_dh_group(&self, group: GroupType) -> anyhow::Result<()> {
+    /// Generates a key pair for another group. Fails once the keys are derived.
+    pub fn set_dh_group(&self, group: GroupType) -> Result<()> {
         self.inner().set_dh_group(group)
     }
 
+    /// Picks another SPI for an IKE SA that is yet to be negotiated. Does nothing for a responder.
     pub fn renew_initiator_spi(&self) {
         let mut inner = self.inner();
         if inner.session_type == SessionType::Initiator {
@@ -126,14 +148,17 @@ impl Ikev2Session {
         }
     }
 
-    pub fn init_from_sa(&self, proposal: Ikev2SaProposal) -> anyhow::Result<()> {
+    /// Takes up the algorithms the responder chose.
+    pub fn init_from_sa(&self, proposal: Ikev2SaProposal) -> Result<()> {
         self.inner().init_from_sa(proposal)
     }
 
-    pub fn init_from_ke(&self, public_key_r: Bytes, nonce_r: Bytes) -> anyhow::Result<()> {
+    /// Derives the session keys from the responder's public key and nonce.
+    pub fn init_from_ke(&self, public_key_r: Bytes, nonce_r: Bytes) -> Result<()> {
         self.inner().init_from_ke(public_key_r, nonce_r)
     }
 
+    /// The keys of the IKE SA, empty before the key exchange.
     pub fn session_keys(&self) -> Arc<Ikev2SessionKeys> {
         self.inner().session_keys.clone()
     }
@@ -143,18 +168,22 @@ impl Ikev2Session {
         self.inner().crypt.clone()
     }
 
+    /// The algorithms of the IKE SA and our key pair.
     pub fn crypto(&self) -> Arc<Crypto> {
         self.inner().crypto.clone()
     }
 
+    /// The integrity algorithm of the IKE SA, `None` with an AEAD cipher.
     pub fn integrity(&self) -> IntegrityAlgorithm {
         self.inner().integrity
     }
 
+    /// Whether the session keys are derived.
     pub fn is_keyed(&self) -> bool {
         self.inner().crypt.is_some()
     }
 
+    /// Records the IKE_SA_INIT request or response as sent, which the AUTH payloads cover.
     pub fn set_sa_init_octets(&self, response: bool, data: Bytes) {
         let mut inner = self.inner();
         if response {
@@ -164,10 +193,12 @@ impl Ikev2Session {
         }
     }
 
+    /// The IKE_SA_INIT request as sent.
     pub fn sa_init_request(&self) -> Bytes {
         self.inner().sa_init_request.clone()
     }
 
+    /// The IKE_SA_INIT response as received.
     pub fn sa_init_response(&self) -> Bytes {
         self.inner().sa_init_response.clone()
     }
@@ -178,36 +209,41 @@ impl Ikev2Session {
         self.inner().fragmentation
     }
 
+    /// Records whether fragmentation was negotiated, see [`Ikev2Session::fragmentation`].
     pub fn set_fragmentation(&self, fragmentation: bool) {
         self.inner().fragmentation = fragmentation;
     }
 
     /// Whether the EAP-keyed AUTH payload runs the `"Key Pad for IKEv2"` step.
-    /// Defaults to `true`, which is what strongSwan does — and a mismatch shows up as AUTHENTICATION_FAILED
+    /// Defaults to `true`, which is what strongSwan does — and a mismatch shows up as AUTHENTICATION_FAILED.
     pub fn set_auth_key_pad(&self, key_pad: bool) {
         self.inner().auth_key_pad = key_pad;
     }
 
-    /// `InitiatorSignedOctets` (RFC 7296 §2.15):
-    pub fn signed_octets_i(&self, id_i: &[u8]) -> anyhow::Result<Bytes> {
+    /// `InitiatorSignedOctets` (RFC 7296 §2.15): the IKE_SA_INIT request, the responder's nonce and the MACed body
+    /// of our ID payload.
+    pub fn signed_octets_i(&self, id_i: &[u8]) -> Result<Bytes> {
         self.inner().signed_octets_i(id_i)
     }
 
-    /// `ResponderSignedOctets`: the mirror, over the IKE_SA_INIT response, our
-    pub fn signed_octets_r(&self, id_r: &[u8]) -> anyhow::Result<Bytes> {
+    /// `ResponderSignedOctets`: the mirror, over the IKE_SA_INIT response, our nonce and the responder's ID.
+    pub fn signed_octets_r(&self, id_r: &[u8]) -> Result<Bytes> {
         self.inner().signed_octets_r(id_r)
     }
 
-    pub fn auth_i(&self, id_i: &[u8]) -> anyhow::Result<AuthenticationPayload> {
+    /// The AUTH payload that ends an EAP login, see [`Ikev2Session::set_eap_msk`]. `id_i` is the body of our ID
+    /// payload.
+    pub fn auth_i(&self, id_i: &[u8]) -> Result<AuthenticationPayload> {
         self.inner().auth_i(id_i)
     }
 
-    pub fn auth_i_signature(&self, id_i: &[u8]) -> anyhow::Result<AuthenticationPayload> {
+    /// The AUTH payload of a certificate login. `id_i` is the body of our ID payload.
+    pub fn auth_i_signature(&self, id_i: &[u8]) -> Result<AuthenticationPayload> {
         self.inner().auth_i_signature(id_i)
     }
 
     /// The AUTH payload of a pre-shared key login.
-    pub fn auth_i_pre_shared_key(&self, id_i: &[u8]) -> anyhow::Result<AuthenticationPayload> {
+    pub fn auth_i_pre_shared_key(&self, id_i: &[u8]) -> Result<AuthenticationPayload> {
         self.inner().auth_i_pre_shared_key(id_i)
     }
 
@@ -227,24 +263,27 @@ impl Ikev2Session {
         self.inner().signature_digest = digest;
     }
 
+    /// Verifies the responder's AUTH payload with its certificate, a pre-shared key or the EAP key, as `round` calls
+    /// for. `id_r` is the body of its ID payload. Whether the certificate is to be trusted is not checked here, see
+    /// [`validate_peer_certificates`](crate::certs::validate_peer_certificates).
     pub fn verify_auth_r(
         &self,
         id_r: &[u8],
         auth: &AuthenticationPayload,
         certificates: &[Bytes],
         round: ResponderAuth,
-    ) -> anyhow::Result<()> {
+    ) -> Result<()> {
         self.inner().verify_auth_r(id_r, auth, certificates, round)
     }
 
     /// Derives the child SA keys and installs them for [`crate::esp`].
-    pub fn init_from_child_sa(&self, proposal: Ikev2EspProposal) -> anyhow::Result<()> {
+    pub fn init_from_child_sa(&self, proposal: Ikev2EspProposal) -> Result<()> {
         self.inner().init_from_child_sa(proposal)
     }
 
-    /// Replaces the child SA's keys after a CREATE_CHILD_SA exchange. See
-    /// [`Ikev2SessionImpl::rekey_child_sa`]. `shared_secret` is of the exchange's own key exchange, empty
-    /// without one.
+    /// Replaces the child SA's keys after a CREATE_CHILD_SA exchange (RFC 7296 §2.17). The nonces are those of its
+    /// initiator and responder, and `we_initiated` says which one we are. `shared_secret` is of the exchange's own
+    /// key exchange, empty without one.
     pub fn rekey_child_sa(
         &self,
         proposal: Ikev2EspProposal,
@@ -252,19 +291,22 @@ impl Ikev2Session {
         nonce_i: &[u8],
         nonce_r: &[u8],
         we_initiated: bool,
-    ) -> anyhow::Result<()> {
+    ) -> Result<()> {
         self.inner()
             .rekey_child_sa(proposal, shared_secret, nonce_i, nonce_r, we_initiated)
     }
 
+    /// The Message ID of our next request, as recorded for saving.
     pub fn message_id(&self) -> u32 {
         self.inner().message_id
     }
 
+    /// Records the Message ID of our next request.
     pub fn set_message_id(&self, message_id: u32) {
         self.inner().message_id = message_id;
     }
 
+    /// Records how long the IKE SA lasts, see [`IsakmpSession::lifetime`].
     pub fn set_lifetime(&self, lifetime: Duration) {
         self.inner().lifetime = lifetime;
     }
@@ -320,7 +362,7 @@ impl Ikev2Session {
         proposal: Ikev2SaProposal,
         public_key_i: Bytes,
         nonce_i: Bytes,
-    ) -> anyhow::Result<RekeyedIkeSa> {
+    ) -> Result<RekeyedIkeSa> {
         let ours = KeyExchange::new(proposal.dh_group)?;
         self.inner().key_rekeyed_ike_sa(
             ours.crypto,
@@ -339,7 +381,7 @@ impl Ikev2Session {
         proposal: Ikev2SaProposal,
         public_key_r: Bytes,
         nonce_r: Bytes,
-    ) -> anyhow::Result<RekeyedIkeSa> {
+    ) -> Result<RekeyedIkeSa> {
         self.inner().key_rekeyed_ike_sa(
             ours.crypto,
             proposal,
@@ -364,7 +406,8 @@ pub struct KeyExchange {
 }
 
 impl KeyExchange {
-    pub fn new(group: DhGroup) -> anyhow::Result<Self> {
+    /// A key pair for the given group and a random nonce.
+    pub fn new(group: DhGroup) -> Result<Self> {
         Ok(Self {
             // the algorithms are not settled yet
             crypto: Crypto::with_parameters(DigestType::Sha256, CipherType::Aes256Cbc, group.to_group_type()?)?,
@@ -372,13 +415,15 @@ impl KeyExchange {
         })
     }
 
-    pub fn public_key(&self) -> anyhow::Result<Bytes> {
+    /// The public key as it goes in a KE payload.
+    pub fn public_key(&self) -> Result<Bytes> {
         self.crypto.public_key()
     }
 
-    pub fn shared_secret(&self, public_key: &[u8]) -> anyhow::Result<Bytes> {
+    /// The Diffie-Hellman shared secret with the peer's public key.
+    pub fn shared_secret(&self, public_key: &[u8]) -> Result<Bytes> {
         let expected = self.crypto.group_type().public_key_len();
-        anyhow::ensure!(
+        ensure!(
             public_key.len() == expected,
             "Peer's public key is {} bytes, group {:?} wants {expected}",
             public_key.len(),
@@ -387,6 +432,7 @@ impl KeyExchange {
         self.crypto.shared_secret(public_key)
     }
 
+    /// The nonce.
     pub fn nonce(&self) -> Bytes {
         self.nonce.clone()
     }
@@ -409,10 +455,12 @@ impl RekeyedIkeSa {
         self.responder.public_key.clone()
     }
 
+    /// Our nonce, as the responder of the rekey.
     pub fn nonce(&self) -> Bytes {
         self.responder.nonce.clone()
     }
 
+    /// The group of the new key exchange.
     pub fn dh_group(&self) -> GroupType {
         self.crypto.group_type()
     }
@@ -455,11 +503,11 @@ impl IsakmpSession for Ikev2Session {
         self.inner().client_cert.clone()
     }
 
-    fn load(&self, data: &[u8]) -> anyhow::Result<OfficeMode> {
+    fn load(&self, data: &[u8]) -> Result<Option<OfficeMode>> {
         self.inner().load(data)
     }
 
-    fn save(&self, office_mode: &OfficeMode) -> anyhow::Result<Vec<u8>> {
+    fn save(&self, office_mode: Option<&OfficeMode>) -> Result<Vec<u8>> {
         self.inner().save(office_mode)
     }
 
@@ -481,7 +529,8 @@ struct Ikev2SessionStore {
     initiator: Arc<EndpointData>,
     responder: Arc<EndpointData>,
     session_keys: Arc<Ikev2SessionKeys>,
-    office_mode: OfficeMode,
+    // a nil where there is none; an address reads as it did before this was optional
+    office_mode: Option<OfficeMode>,
     digest_type: DigestType,
     prf_type: DigestType,
     cipher_type: CipherType,
@@ -525,10 +574,10 @@ struct Ikev2SessionImpl {
 }
 
 impl Ikev2SessionImpl {
-    fn new(identity: Identity, session_type: SessionType, group: GroupType) -> anyhow::Result<Self> {
+    fn new(identity: Identity, session_type: SessionType, group: GroupType) -> Result<Self> {
         let (pre_shared_key, (hybrid_auth, client_cert)) = match identity {
             Identity::PreSharedKey { key } => {
-                anyhow::ensure!(!key.expose_secret().is_empty(), "Empty pre-shared key");
+                ensure!(!key.expose_secret().is_empty(), InvalidInput, "Empty pre-shared key");
                 (Some(key), (false, None))
             }
             identity => (None, crate::certs::load_identity(identity)?),
@@ -578,7 +627,10 @@ impl Ikev2SessionImpl {
             esp_in: Arc::default(),
             esp_out: Arc::default(),
             lifetime: Duration::default(),
-            timestamp: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs(),
+            timestamp: SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?
+                .as_secs(),
             message_id: 0,
             previous: None,
         })
@@ -601,7 +653,7 @@ impl Ikev2SessionImpl {
         }
     }
 
-    fn set_dh_group(&mut self, group: GroupType) -> anyhow::Result<()> {
+    fn set_dh_group(&mut self, group: GroupType) -> Result<()> {
         let mut crypto = Crypto::with_parameters(self.crypto.digest_type(), self.crypto.cipher_type(), group)?;
         crypto.set_prf(self.crypto.prf_type());
 
@@ -612,14 +664,14 @@ impl Ikev2SessionImpl {
         Ok(())
     }
 
-    fn init_from_sa(&mut self, proposal: Ikev2SaProposal) -> anyhow::Result<()> {
+    fn init_from_sa(&mut self, proposal: Ikev2SaProposal) -> Result<()> {
         let cipher = proposal.encryption.to_cipher_type(proposal.key_len)?;
         let prf = proposal.prf.to_digest_type()?;
 
         // An AEAD cipher carries its own integrity and must be paired with
         // INTEG_NONE; anything else is a proposal we cannot key (RFC 5282 §8).
         if proposal.encryption.is_aead() != (proposal.integrity == IntegrityAlgorithm::None) {
-            anyhow::bail!(
+            bail!(
                 "Responder chose {:?} with {:?}, which cannot be keyed",
                 proposal.encryption,
                 proposal.integrity
@@ -633,7 +685,7 @@ impl Ikev2SessionImpl {
 
         let group = proposal.dh_group.to_group_type()?;
         if group != self.crypto.group_type() {
-            anyhow::bail!(
+            bail!(
                 "Responder's KE payload is for group {:?}, ours was for {:?}",
                 group,
                 self.crypto.group_type()
@@ -665,7 +717,7 @@ impl Ikev2SessionImpl {
         Ok(())
     }
 
-    fn init_from_ke(&mut self, public_key: Bytes, nonce: Bytes) -> anyhow::Result<()> {
+    fn init_from_ke(&mut self, public_key: Bytes, nonce: Bytes) -> Result<()> {
         let peer_key = match self.session_type {
             SessionType::Initiator => {
                 self.responder = Arc::new(EndpointData {
@@ -686,7 +738,7 @@ impl Ikev2SessionImpl {
         };
 
         let expected = self.crypto.group_type().public_key_len();
-        anyhow::ensure!(
+        ensure!(
             peer_key.len() == expected,
             "Responder's public key is {} bytes, group {:?} wants {}",
             peer_key.len(),
@@ -725,7 +777,7 @@ impl Ikev2SessionImpl {
         responder: &EndpointData,
         shared_secret: Bytes,
         skeyseed: Bytes,
-    ) -> anyhow::Result<(Ikev2SessionKeys, Ikev2Crypt)> {
+    ) -> Result<(Ikev2SessionKeys, Ikev2Crypt)> {
         let nonces = [initiator.nonce.as_ref(), responder.nonce.as_ref()].concat();
 
         let mut seed = BytesMut::with_capacity(nonces.len() + 16);
@@ -791,14 +843,18 @@ impl Ikev2SessionImpl {
         our_nonce: Bytes,
         peer_public_key: Bytes,
         peer_nonce: Bytes,
-    ) -> anyhow::Result<RekeyedIkeSa> {
-        anyhow::ensure!(self.crypt.is_some(), "Cannot rekey an IKE SA that is not keyed");
+    ) -> Result<RekeyedIkeSa> {
+        ensure!(
+            self.crypt.is_some(),
+            InvalidInput,
+            "Cannot rekey an IKE SA that is not keyed"
+        );
 
         let cipher = proposal.encryption.to_cipher_type(proposal.key_len)?;
         let prf = proposal.prf.to_digest_type()?;
 
         if proposal.encryption.is_aead() != (proposal.integrity == IntegrityAlgorithm::None) {
-            anyhow::bail!(
+            bail!(
                 "Peer proposed {:?} with {:?} for the IKE SA, which cannot be keyed",
                 proposal.encryption,
                 proposal.integrity
@@ -816,7 +872,7 @@ impl Ikev2SessionImpl {
         let crypto = Arc::new(crypto);
 
         let expected = crypto.group_type().public_key_len();
-        anyhow::ensure!(
+        ensure!(
             peer_public_key.len() == expected,
             "Peer's public key is {} bytes, group {:?} wants {}",
             peer_public_key.len(),
@@ -911,8 +967,12 @@ impl Ikev2SessionImpl {
         self.message_id = 0;
     }
 
-    fn signed_octets(&self, message: &Bytes, nonce: &Bytes, key: &[u8], id: &[u8]) -> anyhow::Result<Bytes> {
-        anyhow::ensure!(!message.is_empty(), "No IKE_SA_INIT octets: the exchange has not run");
+    fn signed_octets(&self, message: &Bytes, nonce: &Bytes, key: &[u8], id: &[u8]) -> Result<Bytes> {
+        ensure!(
+            !message.is_empty(),
+            InvalidInput,
+            "No IKE_SA_INIT octets: the exchange has not run"
+        );
 
         let mac = self.crypto.prf(key, [id])?;
 
@@ -924,7 +984,7 @@ impl Ikev2SessionImpl {
         Ok(buf.freeze())
     }
 
-    fn signed_octets_i(&self, id_i: &[u8]) -> anyhow::Result<Bytes> {
+    fn signed_octets_i(&self, id_i: &[u8]) -> Result<Bytes> {
         self.signed_octets(
             &self.sa_init_request,
             &self.responder.nonce,
@@ -933,7 +993,7 @@ impl Ikev2SessionImpl {
         )
     }
 
-    fn signed_octets_r(&self, id_r: &[u8]) -> anyhow::Result<Bytes> {
+    fn signed_octets_r(&self, id_r: &[u8]) -> Result<Bytes> {
         self.signed_octets(
             &self.sa_init_response,
             &self.initiator.nonce,
@@ -944,7 +1004,7 @@ impl Ikev2SessionImpl {
 
     /// RFC 7296 §2.15: `prf(prf(Shared Secret, "Key Pad for IKEv2"), octets)`, or the outer PRF alone
     /// where the padding step does not apply.
-    fn auth_shared_key(&self, signed_octets: &[u8], secret: &[u8], key_pad: bool) -> anyhow::Result<Bytes> {
+    fn auth_shared_key(&self, signed_octets: &[u8], secret: &[u8], key_pad: bool) -> Result<Bytes> {
         let key = if key_pad {
             self.crypto.prf(secret, [KEY_PAD])?
         } else {
@@ -954,7 +1014,7 @@ impl Ikev2SessionImpl {
         self.crypto.prf(&key, [signed_octets])
     }
 
-    fn auth_i(&self, id_i: &[u8]) -> anyhow::Result<AuthenticationPayload> {
+    fn auth_i(&self, id_i: &[u8]) -> Result<AuthenticationPayload> {
         let octets = self.signed_octets_i(id_i)?;
 
         Ok(AuthenticationPayload {
@@ -967,12 +1027,12 @@ impl Ikev2SessionImpl {
     }
 
     /// RFC 7296 §2.15 defines the padding step for pre-shared keys, so `auth_key_pad` does not apply.
-    fn pre_shared_key_mic(&self, signed_octets: &[u8]) -> anyhow::Result<Bytes> {
+    fn pre_shared_key_mic(&self, signed_octets: &[u8]) -> Result<Bytes> {
         let key = self.pre_shared_key.as_ref().context("No pre-shared key")?;
         self.auth_shared_key(signed_octets, key.expose_secret(), true)
     }
 
-    fn auth_i_pre_shared_key(&self, id_i: &[u8]) -> anyhow::Result<AuthenticationPayload> {
+    fn auth_i_pre_shared_key(&self, id_i: &[u8]) -> Result<AuthenticationPayload> {
         Ok(AuthenticationPayload {
             auth_method: AuthMethod::SharedKeyMic,
             data: self.pre_shared_key_mic(&self.signed_octets_i(id_i)?)?,
@@ -980,11 +1040,11 @@ impl Ikev2SessionImpl {
     }
 
     /// The AUTH payload of a certificate login, with the method [`SignaturePolicy`] and the key allow.
-    fn auth_i_signature(&self, id_i: &[u8]) -> anyhow::Result<AuthenticationPayload> {
+    fn auth_i_signature(&self, id_i: &[u8]) -> Result<AuthenticationPayload> {
         let certificate = self
             .client_cert
             .as_ref()
-            .context("No client certificate to sign the AUTH payload with")?;
+            .ok_or_else(|| err!(InvalidInput, "No client certificate to sign the AUTH payload with"))?;
 
         let octets = self.signed_octets_i(id_i)?;
 
@@ -1010,16 +1070,16 @@ impl Ikev2SessionImpl {
         auth: &AuthenticationPayload,
         certificates: &[Bytes],
         round: ResponderAuth,
-    ) -> anyhow::Result<()> {
+    ) -> Result<()> {
         let octets = self.signed_octets_r(id_r)?;
 
         if round == ResponderAuth::PreSharedKey {
-            anyhow::ensure!(
+            ensure!(
                 auth.auth_method == AuthMethod::SharedKeyMic,
                 "Responder authenticated with {:?} instead of the pre-shared key",
                 auth.auth_method
             );
-            anyhow::ensure!(
+            ensure!(
                 mac_eq(&self.pre_shared_key_mic(&octets)?, &auth.data),
                 "Responder's pre-shared key AUTH does not match"
             );
@@ -1029,7 +1089,7 @@ impl Ikev2SessionImpl {
         if round == ResponderAuth::Final
             && let Some(msk) = &self.eap_msk
         {
-            anyhow::ensure!(
+            ensure!(
                 auth.auth_method == AuthMethod::SharedKeyMic
                     && mac_eq(&self.auth_shared_key(&octets, msk.expose_secret(), true)?, &auth.data),
                 "Responder's AUTH is not keyed by the EAP MSK"
@@ -1039,7 +1099,7 @@ impl Ikev2SessionImpl {
 
         match auth.auth_method {
             AuthMethod::SharedKeyMic if round == ResponderAuth::Initial => {
-                anyhow::bail!("Responder authenticated with a shared-key MIC instead of a certificate signature");
+                bail!("Responder authenticated with a shared-key MIC instead of a certificate signature");
             }
             AuthMethod::SharedKeyMic => {
                 let expected = self.auth_shared_key(&octets, &self.session_keys.sk_pr, self.auth_key_pad)?;
@@ -1056,7 +1116,7 @@ impl Ikev2SessionImpl {
                     );
                 }
 
-                anyhow::bail!("Responder's shared-key AUTH does not match");
+                bail!("Responder's shared-key AUTH does not match");
             }
             AuthMethod::RsaDigitalSignature => {
                 let certificate = certificates.first().context("No certificate to verify AUTH against")?;
@@ -1072,7 +1132,7 @@ impl Ikev2SessionImpl {
                     }
                 }
 
-                anyhow::bail!("Responder's RSA AUTH signature does not verify");
+                bail!("Responder's RSA AUTH signature does not verify");
             }
             AuthMethod::DigitalSignature
             | AuthMethod::EcdsaSha256P256
@@ -1083,12 +1143,12 @@ impl Ikev2SessionImpl {
                 debug!("Responder's AUTH signature verified with {scheme:?}");
                 Ok(())
             }
-            other => anyhow::bail!("Unsupported AUTH method: {:?}", other),
+            other => bail!("Unsupported AUTH method: {:?}", other),
         }
     }
 
     /// RFC 7296 §2.17: `KEYMAT = prf+(SK_d, Ni | Nr)` for the child SA created by IKE_AUTH
-    fn init_from_child_sa(&mut self, proposal: Ikev2EspProposal) -> anyhow::Result<()> {
+    fn init_from_child_sa(&mut self, proposal: Ikev2EspProposal) -> Result<()> {
         let nonces = [self.initiator.nonce.as_ref(), self.responder.nonce.as_ref()].concat();
         let we_initiated = self.session_type == SessionType::Initiator;
 
@@ -1103,15 +1163,15 @@ impl Ikev2SessionImpl {
         nonce_i: &[u8],
         nonce_r: &[u8],
         we_initiated: bool,
-    ) -> anyhow::Result<()> {
+    ) -> Result<()> {
         let seed = [shared_secret, nonce_i, nonce_r].concat();
 
         self.key_child_sa(proposal, &seed, we_initiated)
     }
 
-    fn key_child_sa(&mut self, proposal: Ikev2EspProposal, seed: &[u8], we_initiated: bool) -> anyhow::Result<()> {
+    fn key_child_sa(&mut self, proposal: Ikev2EspProposal, seed: &[u8], we_initiated: bool) -> Result<()> {
         if proposal.encryption.is_aead() != (proposal.integrity == IntegrityAlgorithm::None) {
-            anyhow::bail!(
+            bail!(
                 "Responder chose {:?} with {:?} for the child SA, which cannot be keyed",
                 proposal.encryption,
                 proposal.integrity
@@ -1174,7 +1234,7 @@ impl Ikev2SessionImpl {
         Ok(())
     }
 
-    fn load(&mut self, data: &[u8]) -> anyhow::Result<OfficeMode> {
+    fn load(&mut self, data: &[u8]) -> Result<Option<OfficeMode>> {
         let store = rmp_serde::from_slice::<Ikev2SessionStore>(data)?;
 
         let mut crypto = Crypto::with_parameters(store.digest_type, store.cipher_type, store.group_type)?;
@@ -1225,12 +1285,12 @@ impl Ikev2SessionImpl {
         Ok(store.office_mode)
     }
 
-    fn save(&self, office_mode: &OfficeMode) -> anyhow::Result<Vec<u8>> {
+    fn save(&self, office_mode: Option<&OfficeMode>) -> Result<Vec<u8>> {
         let store = Ikev2SessionStore {
             initiator: self.initiator.clone(),
             responder: self.responder.clone(),
             session_keys: self.session_keys.clone(),
-            office_mode: office_mode.clone(),
+            office_mode: office_mode.cloned(),
             digest_type: self.crypto.digest_type(),
             prf_type: self.crypto.prf_type(),
             cipher_type: self.crypto.cipher_type(),
@@ -1667,6 +1727,7 @@ mod tests {
             key: key.to_vec().into(),
         };
         assert!(Ikev2Session::new(identity(b""), SessionType::Initiator).is_err());
+        #[cfg(feature = "ikev1")]
         assert!(crate::ikev1::session::Ikev1Session::new(identity(b"key"), SessionType::Initiator).is_err());
         assert!(!format!("{:?}", identity(b"hunter2")).contains(&format!("{:?}", b"hunter2")));
     }
@@ -2236,7 +2297,7 @@ mod tests {
     fn test_save_load_keeps_child_sa_spis_only() {
         let session = authenticated();
 
-        let saved = session.save(&office_mode()).unwrap();
+        let saved = session.save(Some(&office_mode())).unwrap();
         let loaded = test_session(SessionType::Initiator);
         loaded.load(&saved).unwrap();
         assert_eq!(loaded.esp_in().spi, 0);
@@ -2251,7 +2312,7 @@ mod tests {
             })
             .unwrap();
 
-        let saved = session.save(&office_mode()).unwrap();
+        let saved = session.save(Some(&office_mode())).unwrap();
         let loaded = test_session(SessionType::Initiator);
         loaded.load(&saved).unwrap();
 
@@ -2269,10 +2330,10 @@ mod tests {
             PseudoRandomFunction::HmacSha512,
             IntegrityAlgorithm::HmacSha384_192,
         );
-        let saved = session.save(&office_mode()).unwrap();
+        let saved = session.save(Some(&office_mode())).unwrap();
 
         let loaded = test_session(SessionType::Initiator);
-        let restored = loaded.load(&saved).unwrap();
+        let restored = loaded.load(&saved).unwrap().unwrap();
 
         assert_eq!(restored.ip_address, office_mode().ip_address);
         assert_eq!(restored.ccc_session, office_mode().ccc_session);
@@ -2368,5 +2429,39 @@ mod tests {
         assert_ne!(nonce, session.responder().nonce);
 
         let _ = BasicPayload::new(nonce);
+    }
+
+    #[test]
+    fn test_a_session_without_an_address_is_restored() {
+        let session = authenticated();
+        let saved = session.save(None).unwrap();
+        let loaded = Ikev2Session::new(Identity::None, SessionType::Initiator).unwrap();
+        assert!(loaded.load(&saved).unwrap().is_none());
+        assert_eq!(loaded.initiator_spi(), session.initiator_spi());
+    }
+
+    /// Sessions saved before the address was optional have to load still.
+    #[test]
+    fn test_an_optional_address_is_stored_as_before() {
+        assert_eq!(
+            rmp_serde::to_vec(&Some(office_mode())).unwrap(),
+            rmp_serde::to_vec(&office_mode()).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_debug_output_has_no_keys() {
+        let material = EspCryptMaterial {
+            sk_e: Bytes::from_static(b"secret key"),
+            sk_a: Bytes::from_static(b"secret key"),
+            ..Default::default()
+        };
+        let identity = Identity::Pkcs8 {
+            data: b"secret key".to_vec(),
+            hybrid_auth: false,
+        };
+        for debug in [format!("{material:?}"), format!("{identity:?}")] {
+            assert!(!debug.contains("secret") && !debug.contains("115"), "{debug}");
+        }
     }
 }

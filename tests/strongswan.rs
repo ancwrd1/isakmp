@@ -10,6 +10,7 @@ use std::{
 
 use bytes::Bytes;
 use isakmp::{
+    ErrorKind,
     crypto::GroupType,
     esp::{EspCodec, EspEncapType},
     ikev2::{
@@ -241,8 +242,9 @@ async fn test_pre_shared_key_with_cbc() {
 #[ignore = "needs a gateway, see tests/strongswan/run.sh"]
 async fn test_wrong_pre_shared_key_is_refused() {
     let mut client = Client::connect(pre_shared_key("another key"), config("psk@example.com")).await;
-    let err = client.service.do_auth(auth_request()).await.unwrap_err().to_string();
-    assert!(err.contains("AuthenticationFailed"), "{err}");
+    let err = client.service.do_auth(auth_request()).await.unwrap_err();
+    assert!(err.to_string().contains("AuthenticationFailed"), "{err}");
+    assert_eq!(err.kind(), ErrorKind::Authentication);
 }
 
 /// Our own addresses on both ends of the tunnel, with nothing for the gateway to assign.
@@ -300,8 +302,9 @@ async fn test_rsa_signature_the_gateway_does_not_allow() {
         ..config("rsa@example.com")
     };
     let mut client = Client::connect(identity, config).await;
-    let err = client.service.do_auth(auth_request()).await.unwrap_err().to_string();
-    assert!(err.contains("AuthenticationFailed"), "{err}");
+    let err = client.service.do_auth(auth_request()).await.unwrap_err();
+    assert!(err.to_string().contains("AuthenticationFailed"), "{err}");
+    assert_eq!(err.kind(), ErrorKind::Authentication);
 }
 
 /// AUTH method 14 with RSASSA-PKCS1-v1_5, and method 1.
@@ -372,9 +375,14 @@ async fn test_eap_mschapv2() {
 #[ignore = "needs a gateway, see tests/strongswan/run.sh"]
 async fn test_wrong_eap_mschapv2_password_is_refused() {
     let mut client = mschapv2_challenge().await;
-    let err = client.service.step(Bytes::from("wrong")).await.unwrap_err().to_string();
-    assert!(err.contains("wrong user name or password"), "{err}");
+    let err = client.service.step(Bytes::from("wrong")).await.unwrap_err();
+    assert!(err.to_string().contains("wrong user name or password"), "{err}");
+    assert_eq!(err.kind(), ErrorKind::Authentication);
 }
+
+/// Held while the gateway checks a password with PAM: now and then it refuses the right one if another login has it
+/// check a wrong one at the same time.
+static PAM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
 #[ignore = "needs a gateway, see tests/strongswan/run.sh"]
@@ -387,7 +395,9 @@ async fn test_eap_gtc() {
     };
     assert_eq!(prompt.eap_type(), Some(EapType::GenericTokenCard));
 
+    let pam = PAM.lock().await;
     let step = client.service.step(Bytes::from_static(b"gtc password")).await.unwrap();
+    drop(pam);
     let Ikev2Step::Done(result) = step else {
         panic!("expected the login to finish, got {step:?}")
     };
@@ -399,6 +409,7 @@ async fn test_eap_gtc() {
 async fn test_wrong_eap_gtc_password_is_refused() {
     let mut client = Client::connect(Identity::None, config("gtc@example.com")).await;
     client.service.do_auth(auth_request()).await.unwrap();
+    let _pam = PAM.lock().await;
     let err = client
         .service
         .step(Bytes::from_static(b"wrong"))
@@ -472,8 +483,9 @@ async fn test_gateway_without_forward_secrecy_is_refused() {
     };
     let mut client = Client::connect(pre_shared_key("a shared key"), config).await;
     client.login().await;
-    let err = client.service.rekey_child_sa().await.unwrap_err().to_string();
-    assert!(err.contains("NoProposalChosen"), "{err}");
+    let err = client.service.rekey_child_sa().await.unwrap_err();
+    assert!(err.to_string().contains("NoProposalChosen"), "{err}");
+    assert_eq!(err.kind(), ErrorKind::NoProposal);
 }
 
 /// The gateway replaces the IKE SA, and the tunnel goes on with keys from the new one.

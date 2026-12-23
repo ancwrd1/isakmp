@@ -4,7 +4,7 @@
 //!
 //! IKEv2 shares no payload numbering, exchange numbering or transform encoding
 //! with these, so its own registries live in [`crate::ikev2::model`]. Both are
-//! built with [`crate::model::registry`], so every value round-trips through
+//! built with the `registry!` macro of the crate, so every value round-trips through
 //! an `Other` (or `Reserved`) fallback unchanged.
 
 use std::{fmt, net::Ipv4Addr, time::Duration};
@@ -15,15 +15,22 @@ use bytes::Bytes;
 pub use crate::model::VID_CHECKPOINT;
 use crate::{
     crypto::DigestType,
+    error::Result,
     model::{EspAuthentication, IkeCertificateValidation, registry},
 };
 
+/// Vendor ID: IKE fragmentation.
 pub const VID_FRAGMENTATION: &[u8] = b"\x40\x48\xb7\xd5\x6e\xbc\xe8\x85\x25\xe7\xde\x7f\x00\xd6\xc2\xd3";
+/// Vendor ID: NAT traversal (RFC 3947).
 pub const VID_NATT: &[u8] = b"\x4a\x13\x1c\x81\x07\x03\x58\x45\x5c\x57\x28\xf2\x0e\x95\x45\x2f";
+/// Vendor ID: extensions, followed by a word of flags.
 pub const VID_EXT_WITH_FLAGS: &[u8] =
     b"\x3c\xf1\x87\xb2\x47\x40\x29\xea\x46\xac\x7f\xd0\xea\xf2\x89\xf5\x00\x00\x00\x03";
+/// Vendor ID: `INITIAL_CONTACT` is understood.
 pub const VID_INITIAL_CONTACT: &[u8] = b"\x26\x24\x4d\x38\xed\xdb\x61\xb3\x17\x2a\x36\xe3\xd0\xcf\xb8\x19";
+/// Vendor ID: NAT traversal by draft-ietf-ipsec-nat-t-ike-02.
 pub const VID_IPSEC_NAT_T: &[u8] = b"\x90\xcb\x80\x91\x3e\xbb\x69\x6e\x08\x63\x81\xb5\xec\x42\x7b\x1f";
+/// Vendor ID: Windows, followed by a word with its version.
 pub const VID_MS_NT5: &[u8] = b"\x1e\x2b\x51\x69\x05\x99\x1c\x7d\x7c\x96\xfc\xbf\xb5\x87\xe4\x61\x00\x00\x00\x04";
 
 bitflags! {
@@ -31,33 +38,49 @@ bitflags! {
     /// IKEv2 flags in [`crate::ikev2::model::Flags`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct IsakmpFlags: u8 {
+        /// The payloads are encrypted.
         const ENCRYPTION = 0b0000_0001;
+        /// The sender wants to know when the SA is set up, before it is used.
         const COMMIT = 0b0000_0010;
+        /// The message is authenticated but not encrypted.
         const AUTHENTICATION = 0b0000_0100;
     }
 
+    /// The situation a security association is for, RFC 2407 §4.2.
+    /// The situation a security association is for, RFC 2407 §4.2.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct SituationFlags: u32 {
+        /// The identity of the peer decides, which is all that is in use.
         const IDENTITY_ONLY = 0b0000_0001;
+        /// The environment has levels of secrecy.
         const SECRECY = 0b0000_0010;
+        /// The environment has levels of integrity.
         const INTEGRITY = 0b0000_0100;
     }
 }
 
+/// The secrecy or integrity part of a [`Situation`].
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct SituationData {
+    /// The level.
     pub level: Bytes,
+    /// A bitmap of the categories.
     pub category: Bytes,
 }
 
+/// The situation of a labelled security association, RFC 2407 §4.6.1.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct Situation {
+    /// The domain the levels and categories are defined in.
     pub labeled_domain_identifier: u32,
+    /// Present with [`SituationFlags::SECRECY`].
     pub secrecy: Option<SituationData>,
+    /// Present with [`SituationFlags::INTEGRITY`].
     pub integrity: Option<SituationData>,
 }
 
 registry! {
+    /// Protocols a proposal or notification is for, RFC 2407 §4.4.1.
     #[derive(Default)]
     ProtocolId: u8 as Other {
         Reserved = 0,
@@ -70,6 +93,7 @@ registry! {
 }
 
 registry! {
+    /// What a proposal is for: the ciphers of ESP (RFC 2407 §4.4.4), or `KeyIke` for an IKE SA.
     #[derive(Default)]
     TransformId: u8 as Other {
         Reserved = 0,
@@ -81,6 +105,7 @@ registry! {
 }
 
 registry! {
+    /// Ciphers of an IKE SA, RFC 2409 appendix A and RFC 3602.
     #[derive(Default)]
     IkeEncryptionAlgorithm: u16 {
         #[default]
@@ -90,6 +115,7 @@ registry! {
 }
 
 registry! {
+    /// Diffie-Hellman groups of an IKE SA, RFC 2409 appendix A.
     #[derive(Default)]
     IkeGroupDescription: u16 {
         #[default]
@@ -99,6 +125,7 @@ registry! {
 }
 
 registry! {
+    /// Hashes of an IKE SA, RFC 2409 appendix A and RFC 4868.
     #[derive(Default)]
     IkeHashAlgorithm: u16 {
         Sha = 2,
@@ -111,6 +138,7 @@ registry! {
 }
 
 registry! {
+    /// The unit of a lifetime, RFC 2409 appendix A.
     #[derive(Default)]
     LifeType: u16 {
         #[default]
@@ -119,6 +147,7 @@ registry! {
 }
 
 registry! {
+    /// How both sides authenticate, RFC 2409 appendix A.
     #[derive(Default)]
     IkeAuthMethod: u16 {
         RsaSignature = 3,
@@ -149,13 +178,13 @@ registry! {
 impl EspAuthAlgorithm {
     /// Resolve to the crypto-layer algorithm, for
     /// [`crate::model::EspCryptMaterial`].
-    pub fn to_authentication(&self) -> anyhow::Result<EspAuthentication> {
+    pub fn to_authentication(&self) -> Result<EspAuthentication> {
         let digest = match self {
             EspAuthAlgorithm::HmacMd5 => DigestType::Md5,
             EspAuthAlgorithm::HmacSha96 | EspAuthAlgorithm::HmacSha160 => DigestType::Sha1,
             EspAuthAlgorithm::HmacSha256 | EspAuthAlgorithm::HmacSha256v2 => DigestType::Sha256,
             EspAuthAlgorithm::Other(other) => {
-                anyhow::bail!("Unsupported ESP authentication algorithm: {}", other)
+                bail!("Unsupported ESP authentication algorithm: {}", other)
             }
         };
 
@@ -165,6 +194,7 @@ impl EspAuthAlgorithm {
         })
     }
 
+    /// Length of the integrity key in bytes.
     pub fn key_len(&self) -> usize {
         match self {
             EspAuthAlgorithm::HmacMd5 => 16,
@@ -187,6 +217,7 @@ impl EspAuthAlgorithm {
 }
 
 registry! {
+    /// How ESP packets are encapsulated, RFC 2407 §4.5 and RFC 3947 §5.1.
     #[derive(Default)]
     EspEncapMode: u16 {
         #[default]
@@ -196,6 +227,7 @@ registry! {
 }
 
 registry! {
+    /// Kinds of identities, RFC 2407 §4.6.2.1.
     #[derive(Default)]
     IdentityType: u8 {
         #[default]
@@ -207,6 +239,7 @@ registry! {
 }
 
 registry! {
+    /// Notifications, RFC 2408 §3.14.1.
     #[derive(Default)]
     NotifyMessageType: u16 {
         #[default]
@@ -248,6 +281,7 @@ registry! {
 }
 
 registry! {
+    /// Kinds of authentication by a user, draft-ietf-ipsec-isakmp-xauth-06 §7.2.
     #[derive(Default)]
     UserAuthType: u16 {
         #[default]
@@ -368,6 +402,7 @@ pub(crate) fn is_sensitive_config_attribute(attribute_type: u16) -> bool {
 }
 
 registry! {
+    /// Encodings of a certificate, RFC 2408 §3.9.
     #[derive(Default)]
     CertificateType: u8 as Reserved {
         #[default]
@@ -386,6 +421,7 @@ registry! {
 }
 
 registry! {
+    /// Messages of the configuration method, draft-ietf-ipsec-isakmp-mode-cfg-05 §3.2.
     #[derive(Default)]
     AttributesPayloadType: u8 as Reserved {
         #[default]
@@ -401,13 +437,21 @@ registry! {
 /// [`crate::ikev2::model::Ikev2SaProposal`].
 #[derive(Debug, Clone, Eq, PartialEq, Default)]
 pub struct SaProposal {
+    /// The initiator's cookie.
     pub initiator_spi: u64,
+    /// The responder's cookie.
     pub responder_spi: u64,
+    /// The body of the SA payload we sent, which the authentication hashes cover.
     pub sa_bytes: Bytes,
+    /// The hash, also used as the PRF.
     pub hash_alg: IkeHashAlgorithm,
+    /// The cipher.
     pub enc_alg: IkeEncryptionAlgorithm,
+    /// The key length of the cipher in bytes.
     pub key_len: usize,
+    /// The Diffie-Hellman group.
     pub group: IkeGroupDescription,
+    /// How long the IKE SA lasts.
     pub lifetime: Duration,
 }
 
@@ -430,23 +474,36 @@ impl fmt::Display for SaProposal {
 /// when it rekeys on its own (`peer_initiated`).
 #[derive(Debug, Clone, Eq, PartialEq, Default)]
 pub struct EspProposal {
+    /// The SPI the quick mode's initiator receives on.
     pub spi_i: u32,
+    /// The nonce of the quick mode's initiator.
     pub nonce_i: Bytes,
+    /// The SPI the quick mode's responder receives on.
     pub spi_r: u32,
+    /// The nonce of the quick mode's responder.
     pub nonce_r: Bytes,
+    /// The cipher.
     pub transform_id: TransformId,
+    /// The integrity algorithm.
     pub auth_alg: EspAuthAlgorithm,
+    /// The key length of the cipher in bytes.
     pub key_len: usize,
+    /// Whether the peer started the quick mode.
     pub peer_initiated: bool,
 }
 
+/// What [`Ikev1Service::do_identity_protection`](crate::ikev1::service::Ikev1Service::do_identity_protection) needs
+/// to identify the user and the gateway.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct IdentityRequest {
+    /// The Check Point authentication blob, which names the client and the login option.
     pub auth_blob: String,
+    /// How to validate the gateway's certificate.
     pub certificate_validation: IkeCertificateValidation,
     /// Gateway host name the certificate must be valid for, under trusted-anchor validation
     pub server_name: Option<String>,
     /// Gateway address the certificate must be valid for, under trusted-anchor validation
     pub server_ip: Option<Ipv4Addr>,
+    /// Whether to wait for the gateway to ask for authentication factors, such as a password.
     pub with_mfa: bool,
 }

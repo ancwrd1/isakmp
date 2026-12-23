@@ -392,7 +392,7 @@ async fn main() -> anyhow::Result<()> {
     println!("Lifetime: {lifetime}");
     println!("Office mode: {office_mode:#?}");
 
-    let saved = service.session().save(&office_mode)?;
+    let saved = service.session().save(Some(&office_mode))?;
 
     drop(service);
 
@@ -400,7 +400,7 @@ async fn main() -> anyhow::Result<()> {
     udp.connect(format!("{address}:4500")).await?;
 
     let session = Ikev1Session::new(identity.clone(), SessionType::Initiator)?;
-    let office_mode = session.load(&saved)?;
+    let office_mode = session.load(&saved)?.context("No office mode in the saved session")?;
     println!("Loaded office mode: {office_mode:#?}");
 
     let transport = Box::new(UdpTransport::new(Arc::new(udp), session.new_codec()));

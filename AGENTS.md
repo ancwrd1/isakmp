@@ -4,14 +4,14 @@ Guidance for AI coding agents working in this repository.
 
 ## What this is
 
-`isakmp` is a Rust library implementing a **minimal IKE/ISAKMP initiator** — both
-IKEv1 (RFC 2409) and IKEv2 (RFC 7296) — plus the ESP data path, specialised for
-**Check Point VPN gateways**. It is consumed mainly by
-[snx-rs](https://github.com/ancwrd1/snx-rs). Only the subset of IKE needed to
-bring up a Check Point IPSec tunnel is implemented; this is not a general-purpose
-IKE stack, and it has no responder-side state machine.
+`isakmp` is a Rust library implementing a **minimal IKE/ISAKMP initiator** — IKEv2
+(RFC 7296) for standard gateways and Check Point's, IKEv1 (RFC 2409) for **Check
+Point VPN gateways** only — plus the ESP data path. It is consumed mainly by
+[snx-rs](https://github.com/ancwrd1/snx-rs). Only what a client needs to bring up a
+tunnel is implemented; it has no responder-side state machine.
 
-Licensed AGPL-3.0 (`COPYING`). Edition 2024; toolchain in use is Rust 1.98.
+Licensed MIT or Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). Edition 2024; the minimum Rust version is in
+`Cargo.toml`.
 
 ## Build, test, lint
 
@@ -20,11 +20,17 @@ three before considering a change done:
 
 ```sh
 cargo fmt --check
-cargo clippy --workspace --examples --tests -- -D warnings
-cargo test --workspace --examples --tests
+cargo clippy --workspace --examples --tests --features ikev1,tcpt -- -D warnings
+cargo test --workspace --examples --tests --features ikev1,tcpt
 ```
 
-The suite is ~137 tests and runs in well under a second; there is no reason to
+The two features are the Check Point ones, which are off by default: without them their code and tests are skipped.
+
+CI also builds the docs with `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`, runs the doc tests, and tests each
+feature alone (`--no-default-features --features esp`, `ikev1`, `pkcs11`, `platform-verifier`, `tcpt`, `default`, and none). Do
+the same after touching a `cfg`, a dependency or a public item.
+
+The suite is ~300 tests and runs in about a second; there is no reason to
 run a narrower subset. `openssl` and `cryptoki` are linked from the system, so a
 build needs OpenSSL development headers.
 
@@ -37,13 +43,15 @@ each group nested with braces (`use crate::{ikev1::{model::*, payload::*}, …}`
 
 ```
 src/
-  lib.rs          module list only
+  lib.rs          crate docs, features and module list
+  error.rs        Error, ErrorKind, and the crate's Context trait and err!/bail!/ensure! macros
   message.rs      ISAKMP_HEADER_LEN, version bytes, IsakmpMessageCodec<M> trait
   payload.rs      generic 4-byte payload header, PayloadLike, BasicPayload
   model.rs        registry! macro, DataAttribute TLV, Identity, EspCryptMaterial
   session.rs      IsakmpSession trait, EndpointData, OfficeMode, SessionType
   crypto.rs       DigestType/CipherType/GroupType, Crypto (OpenSSL wrapper)
-  certs.rs        ClientCertificate impls: PKCS12/PKCS8, PKCS11, Windows store
+  certs.rs        ClientCertificate, PKCS12/PKCS8, gateway certificate validation
+  certs/          PKCS11, Windows store and macOS keychain
   esp.rs          EspCodec — ESP encap/decap over IPv4, CBC+HMAC and AEAD
   rfc1751.rs      key_to_english for the hybrid-auth word list
   transport.rs    IsakmpTransport<M>, CheckInformational; udp + tcpt impls
@@ -51,7 +59,8 @@ src/
   ikev2/          codec, config, message, model, payload, service, session, eap,
                   md4, mschapv2, signature (AUTH signatures, RFC 7427)
 tests/            integration tests + binary fixtures (mm.bin, ip-udp-esp.bin)
-examples/         cp-ikev1.rs, cp-ikev2.rs — CLI clients against a live gateway
+examples/         cp-ikev1.rs, cp-ikev2.rs, strongswan.rs — CLI clients against a live gateway
+fuzz/             cargo-fuzz targets for the codecs, ESP and EAP, a workspace of its own
 ```
 
 ## Architecture
@@ -97,9 +106,15 @@ profile's exact payloads: do not update them without a live gateway run.
 
 ## Conventions
 
-- **Errors**: `anyhow` everywhere — `anyhow::Result<T>`, `.context(…)`,
-  `anyhow::bail!`. No custom error enum, no `unwrap()` outside tests.
-- **Logging**: `tracing` (`debug!`, `trace!`, `warn!`). Never log key material.
+- **Errors**: `crate::error::{Result, Context}` with the `err!`, `bail!` and `ensure!` macros, which work as in
+  `anyhow` and make a `Protocol` error unless an `ErrorKind` comes before the message
+  (`bail!(InvalidInput, "…")`). `.context(…)` keeps the kind of the error it wraps. The kind is API: callers decide
+  by it whether to ask for the password again or to reconnect. No `unwrap()` outside tests; `anyhow` is for tests
+  and examples only.
+- **Public API**: every public item is documented (`missing_docs` is on). Result structs and enums that may grow
+  are `#[non_exhaustive]`; configuration structs are not, so that `..Default::default()` works.
+- **Logging**: `tracing` (`debug!`, `trace!`, `warn!`). Never log key material; types that hold it
+  leave it out of their `Debug`.
 - **Bytes**: `bytes::Bytes`/`BytesMut` for wire data, `byteorder` for reads.
 - **Wire registries**: declared with the `registry!` macro in `src/model.rs`.
   Every registry has a fallback variant (`Other(repr)`) so unknown values
@@ -157,8 +172,8 @@ profile's exact payloads: do not update them without a live gateway run.
   run `cargo test --test pkcs11 -- --ignored`, after any change to `Pkcs11Certificate`.
 - Crypto is pinned to published test vectors (NIST for AES-GCM) where they
   exist.
-- The examples need a **live Check Point gateway** and are not exercised by CI
-  beyond compiling.
+- The examples need a **live gateway** and are not exercised by CI beyond compiling.
+- `cargo +nightly fuzz run ikev2` fuzzes a parser (`ikev1`, `ikev2`, `esp`, `eap`). CI runs each for half a minute.
 
 ## Working notes
 

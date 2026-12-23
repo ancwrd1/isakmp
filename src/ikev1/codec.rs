@@ -1,3 +1,5 @@
+//! Encoding, decoding and encryption of IKEv1 messages.
+
 use std::io::Cursor;
 
 use byteorder::{BigEndian, ReadBytesExt};
@@ -5,6 +7,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tracing::{debug, trace};
 
 use crate::{
+    error::{Error, Result},
     ikev1::{
         message::Ikev1Message,
         model::{ExchangeType, IsakmpFlags, PayloadType},
@@ -18,18 +21,20 @@ const EXCHANGE_TYPE_OFFSET: usize = 18;
 const FLAGS_OFFSET: usize = 19;
 const MESSAGE_ID_OFFSET: usize = 20;
 
+/// Encodes and decodes the messages of one [`Ikev1Session`], encrypted once it has keys.
 pub struct Ikev1Codec {
     session: Ikev1Session,
 }
 
 impl Ikev1Codec {
+    /// A codec that follows a session: it uses the keys as soon as the session has them.
     pub fn new(session: Ikev1Session) -> Self {
         Self { session }
     }
 }
 
 impl IsakmpMessageCodec<Ikev1Message> for Ikev1Codec {
-    fn encode(&mut self, message: &Ikev1Message) -> anyhow::Result<Bytes> {
+    fn encode(&mut self, message: &Ikev1Message) -> Result<Bytes> {
         let mut payload_buf = BytesMut::from(Payload::write_all(&message.payloads));
 
         let payload = if message.flags.contains(IsakmpFlags::ENCRYPTION) {
@@ -59,7 +64,14 @@ impl IsakmpMessageCodec<Ikev1Message> for Ikev1Codec {
         Ok(buf.freeze())
     }
 
-    fn decode(&mut self, data: &[u8]) -> anyhow::Result<Option<Ikev1Message>> {
+    fn decode(&mut self, data: &[u8]) -> Result<Option<Ikev1Message>> {
+        self.decode_new(data).map_err(Error::while_parsing)
+    }
+}
+
+impl Ikev1Codec {
+    /// `None` for a message that is not for this session, or that has been received before.
+    fn decode_new(&mut self, data: &[u8]) -> Result<Option<Ikev1Message>> {
         // checked before the duplicate filter so that garbage is not recorded as a received message
         if let Err(e) = Ikev1Message::validate(data) {
             debug!("Discarding invalid IKEv1 message: {}", e);
@@ -131,7 +143,7 @@ impl Ikev1Codec {
             && !self.session.phase1_complete()
     }
 
-    fn decode_message(&self, data: &[u8]) -> anyhow::Result<Ikev1Message> {
+    fn decode_message(&self, data: &[u8]) -> Result<Ikev1Message> {
         let mut reader = Cursor::new(data);
 
         let spi_i = reader.read_u64::<BigEndian>()?;
@@ -244,7 +256,7 @@ mod tests {
             domains: vec![],
         };
         let gateway = Ikev1Session::new(Identity::None, SessionType::Initiator).unwrap();
-        gateway.load(&client.save(&office_mode).unwrap()).unwrap();
+        gateway.load(&client.save(Some(&office_mode)).unwrap()).unwrap();
 
         let (mut client, mut gateway) = (Ikev1Codec::new(client), Ikev1Codec::new(gateway));
         let request = client

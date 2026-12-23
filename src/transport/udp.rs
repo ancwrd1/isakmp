@@ -4,7 +4,6 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Context;
 use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::{
@@ -19,6 +18,7 @@ use tokio::{
 use tracing::{debug, trace, warn};
 
 use crate::{
+    error::Result,
     message::IsakmpMessageCodec,
     transport::{IsakmpTransport, NATT_KEEPALIVE, NATT_KEEPALIVE_INTERVAL, TransportMessage},
 };
@@ -80,13 +80,14 @@ async fn run_keepalive(socket: Arc<UdpSocket>, last_sent: LastSent, period: Dura
     }
 }
 
+/// IKE over UDP. On port 4500 each message has the Non-ESP Marker of RFC 3948 §2.2 in front.
 pub struct UdpTransport<M> {
     socket: Arc<UdpSocket>,
     codec: Box<dyn IsakmpMessageCodec<M> + Send + Sync>,
     message_offset: usize,
     receiver: Receiver<Bytes>,
     arrivals: Arc<Notify>,
-    reader: Option<JoinHandle<anyhow::Result<()>>>,
+    reader: Option<JoinHandle<()>>,
     last_sent: LastSent,
     keepalive_interval: Option<Duration>,
     keepalive: Option<JoinHandle<()>>,
@@ -94,6 +95,8 @@ pub struct UdpTransport<M> {
 }
 
 impl<M> UdpTransport<M> {
+    /// A transport on a connected socket. ESP packets that arrive on it are dropped, see
+    /// [`UdpTransport::with_esp_handler`].
     pub fn new(socket: Arc<UdpSocket>, codec: Box<dyn IsakmpMessageCodec<M> + Send + Sync>) -> Self {
         Self::with_esp_handler(socket, codec, None)
     }
@@ -131,7 +134,9 @@ impl<M> UdpTransport<M> {
 
                 if let Some(data) = strip_non_esp_marker(datagram, message_offset) {
                     debug!("Received ISAKMP message, len: {}", len);
-                    tx.send(Bytes::copy_from_slice(data)).await?;
+                    if tx.send(Bytes::copy_from_slice(data)).await.is_err() {
+                        break;
+                    }
                     arrivals2.notify_one();
                 } else if let Some(esp) = esp.as_mut().filter(|_| is_esp(datagram, message_offset)) {
                     esp(Bytes::copy_from_slice(datagram));
@@ -139,7 +144,6 @@ impl<M> UdpTransport<M> {
                     debug!("Discarding non-IKE datagram, len: {}", len);
                 }
             }
-            Ok::<_, anyhow::Error>(())
         });
 
         Self {
@@ -162,7 +166,7 @@ impl<M> UdpTransport<M> {
         self.arrivals.clone()
     }
 
-    async fn send_datagrams(&mut self, datagrams: &[Bytes]) -> anyhow::Result<()> {
+    async fn send_datagrams(&mut self, datagrams: &[Bytes]) -> Result<()> {
         self.start_keepalive();
         touch(&self.last_sent);
 
@@ -204,7 +208,7 @@ fn keepalive_interval(message_offset: usize) -> Option<Duration> {
 
 impl<M: TransportMessage> UdpTransport<M> {
     /// The datagrams of `message`, each with the Non-ESP Marker this port needs.
-    fn encode(&mut self, message: &M) -> anyhow::Result<Vec<Bytes>> {
+    fn encode(&mut self, message: &M) -> Result<Vec<Bytes>> {
         trace!("Sending ISAKMP message: {:#?}", message);
 
         let datagrams = self
@@ -229,19 +233,19 @@ impl<M: TransportMessage> UdpTransport<M> {
 
 #[async_trait]
 impl<M: TransportMessage> IsakmpTransport<M> for UdpTransport<M> {
-    async fn send(&mut self, message: &M) -> anyhow::Result<()> {
+    async fn send(&mut self, message: &M) -> Result<()> {
         let datagrams = self.encode(message)?;
         self.send_datagrams(&datagrams).await
     }
 
-    async fn send_request(&mut self, message: &M) -> anyhow::Result<()> {
+    async fn send_request(&mut self, message: &M) -> Result<()> {
         let datagrams = self.encode(message)?;
         self.send_datagrams(&datagrams).await?;
         self.last_request = datagrams;
         Ok(())
     }
 
-    async fn retransmit(&mut self) -> anyhow::Result<()> {
+    async fn retransmit(&mut self) -> Result<()> {
         debug!("Retransmitting the last ISAKMP request");
         let datagrams = std::mem::take(&mut self.last_request);
         let result = self.send_datagrams(&datagrams).await;
@@ -253,14 +257,14 @@ impl<M: TransportMessage> IsakmpTransport<M> for UdpTransport<M> {
         false
     }
 
-    async fn receive(&mut self, timeout: Duration) -> anyhow::Result<M> {
+    async fn receive(&mut self, timeout: Duration) -> Result<M> {
         // discarded messages must not extend the wait
         let deadline = Instant::now() + timeout;
 
         let received_message = loop {
             let data = tokio::time::timeout_at(deadline, self.receiver.recv())
                 .await?
-                .context("Receive error")?;
+                .ok_or_else(|| err!(Io, "The socket is closed"))?;
 
             trace!("Received raw bytes: {}", hex::encode(&data));
 
@@ -307,7 +311,7 @@ mod tests {
     struct TestMessage(Bytes);
 
     impl CheckInformational for TestMessage {
-        fn check_informational(&self) -> anyhow::Result<()> {
+        fn check_informational(&self) -> Result<()> {
             Ok(())
         }
     }
@@ -315,11 +319,11 @@ mod tests {
     struct TestCodec;
 
     impl IsakmpMessageCodec<TestMessage> for TestCodec {
-        fn encode(&mut self, message: &TestMessage) -> anyhow::Result<Bytes> {
+        fn encode(&mut self, message: &TestMessage) -> Result<Bytes> {
             Ok(message.0.clone())
         }
 
-        fn decode(&mut self, data: &[u8]) -> anyhow::Result<Option<TestMessage>> {
+        fn decode(&mut self, data: &[u8]) -> Result<Option<TestMessage>> {
             Ok((data != b"discard").then(|| TestMessage(Bytes::copy_from_slice(data))))
         }
     }
@@ -503,7 +507,7 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(5), transport.receive(Duration::from_millis(200)))
             .await
             .expect("the wait was extended");
-        assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
+        assert!(result.unwrap_err().kind() == crate::ErrorKind::Timeout);
         sender.abort();
     }
 }

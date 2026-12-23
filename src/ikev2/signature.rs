@@ -1,7 +1,6 @@
 //! Signatures in AUTH payloads: RFC 7427 (method 14), RFC 8420 for Ed25519, RFC 4754 for the ECDSA methods and
 //! RFC 7296 §3.8 for the RSA one.
 
-use anyhow::Context;
 use bytes::{Bytes, BytesMut};
 use openssl::{
     nid::Nid,
@@ -12,6 +11,7 @@ use openssl::{
 use crate::{
     certs::ClientCertificate,
     crypto::{DigestType, SignatureScheme, ecdsa_from_der, ecdsa_to_der},
+    error::{Context, Result},
     ikev2::{
         model::{AuthMethod, SignatureHashAlgorithm},
         payload::AuthenticationPayload,
@@ -80,6 +80,7 @@ impl SignatureHashAlgorithm {
         }
     }
 
+    /// Whether we can make and verify signatures with this hash.
     pub fn is_supported(self) -> bool {
         self == Self::Identity || self.to_digest_type().is_some()
     }
@@ -115,7 +116,7 @@ pub(crate) fn sign(
     policy: &SignaturePolicy,
     rsa_digest: DigestType,
     octets: &[u8],
-) -> anyhow::Result<(SignatureScheme, AuthenticationPayload)> {
+) -> Result<(SignatureScheme, AuthenticationPayload)> {
     let leaf = certificate
         .certs()
         .into_iter()
@@ -152,7 +153,10 @@ pub(crate) fn sign(
             };
             Ok((scheme, auth))
         }
-        _ => anyhow::bail!("The gateway did not agree to a signature the client certificate's key can make"),
+        _ => bail!(
+            Crypto,
+            "The gateway did not agree to a signature the client certificate's key can make"
+        ),
     }
 }
 
@@ -187,12 +191,12 @@ pub(crate) fn verify(
     policy: &SignaturePolicy,
     certificate: &[u8],
     octets: &[u8],
-) -> anyhow::Result<SignatureScheme> {
+) -> Result<SignatureScheme> {
     let key = X509::from_der(certificate)?.public_key()?;
 
     if auth.auth_method == AuthMethod::DigitalSignature {
         let (scheme, salt_len, signature) = decode(&auth.data)?;
-        anyhow::ensure!(
+        ensure!(
             SignatureHashAlgorithm::of(scheme).is_some_and(|hash| policy.accepted.contains(&hash)),
             "Responder signed with {scheme:?}, whose hash we did not offer"
         );
@@ -201,12 +205,12 @@ pub(crate) fn verify(
     }
 
     let (method, digest, len) = ecdsa_method(&key).context("Not a key for the ECDSA AUTH methods")?;
-    anyhow::ensure!(
+    ensure!(
         auth.auth_method == method,
         "{:?} does not fit the certificate's key",
         auth.auth_method
     );
-    anyhow::ensure!(auth.data.len() == 2 * len, "ECDSA signature of the wrong length");
+    ensure!(auth.data.len() == 2 * len, "ECDSA signature of the wrong length");
 
     let scheme = SignatureScheme::Ecdsa(digest);
     scheme.verify(&key, None, octets, &ecdsa_to_der(&auth.data)?)?;
@@ -214,7 +218,7 @@ pub(crate) fn verify(
 }
 
 /// RFC 7427 §3: the length of the AlgorithmIdentifier, the AlgorithmIdentifier, the signature.
-fn encode(scheme: SignatureScheme, signature: &[u8]) -> anyhow::Result<Bytes> {
+fn encode(scheme: SignatureScheme, signature: &[u8]) -> Result<Bytes> {
     let algorithm = algorithm_identifier(scheme)?;
 
     let mut data = BytesMut::with_capacity(1 + algorithm.len() + signature.len());
@@ -225,7 +229,7 @@ fn encode(scheme: SignatureScheme, signature: &[u8]) -> anyhow::Result<Bytes> {
 }
 
 /// The scheme, the salt length if it is RSASSA-PSS, and the signature.
-fn decode(data: &[u8]) -> anyhow::Result<(SignatureScheme, Option<u8>, &[u8])> {
+fn decode(data: &[u8]) -> Result<(SignatureScheme, Option<u8>, &[u8])> {
     let (len, rest) = data.split_first().context("Empty digital signature")?;
     let (algorithm, signature) = rest
         .split_at_checked(usize::from(*len))
@@ -240,7 +244,7 @@ fn decode(data: &[u8]) -> anyhow::Result<(SignatureScheme, Option<u8>, &[u8])> {
     Ok((SignatureScheme::RsaPss(digest), Some(salt_len), signature))
 }
 
-fn algorithm_identifier(scheme: SignatureScheme) -> anyhow::Result<Vec<u8>> {
+fn algorithm_identifier(scheme: SignatureScheme) -> Result<Vec<u8>> {
     if let SignatureScheme::RsaPss(digest) = scheme {
         let hash = hash_oid(digest).context("No RSASSA-PSS identifier for the digest")?;
         let hash = der(DER_SEQUENCE, &[&der(DER_OID, &[hash]), &der(DER_NULL, &[])]);
@@ -429,7 +433,7 @@ mod tests {
         fn supports(&self, scheme: SignatureScheme) -> bool {
             scheme.fits(&self.key) && (self.limit)(scheme)
         }
-        fn sign(&self, scheme: SignatureScheme, data: &[u8]) -> anyhow::Result<Bytes> {
+        fn sign(&self, scheme: SignatureScheme, data: &[u8]) -> Result<Bytes> {
             scheme.sign(&self.key, data)
         }
     }
