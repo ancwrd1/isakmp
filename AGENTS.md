@@ -145,6 +145,11 @@ profile's exact payloads: do not update them without a live gateway run.
   `IsakmpTransport` (`Script`) that queues responses and records requests, and
   generates throwaway RSA certs with `openssl` for auth paths. Reuse that
   harness for new exchange logic.
+- `tests/strongswan.rs` logs in to a real strongSwan (PSK, RSA certificate, EAP-GTC),
+  pings through the tunnel and rekeys it. The tests are `#[ignore]`d; run them with
+  `tests/strongswan/run.sh`, which needs docker or podman (rootless works) and takes
+  seconds once the image is built. A CI job of its own runs it. Run it after any
+  change to `ikev2/` or `esp.rs`.
 - Crypto is pinned to published test vectors (NIST for AES-GCM) where they
   exist.
 - The examples need a **live Check Point gateway** and are not exercised by CI

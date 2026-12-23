@@ -71,6 +71,7 @@ pub fn load_identity(identity: Identity) -> anyhow::Result<(bool, Option<Arc<dyn
         Identity::System { common_name } => (true, Some(Arc::new(windows::SystemCertificate::new(&common_name)?))),
         #[cfg(target_os = "macos")]
         Identity::System { common_name } => (true, Some(Arc::new(macos::SystemCertificate::new(&common_name)?))),
+        Identity::PreSharedKey { .. } => anyhow::bail!("Pre-shared keys are supported with IKEv2 only"),
         Identity::None => (false, None),
     })
 }

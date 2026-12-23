@@ -8,6 +8,7 @@ use std::{
 use anyhow::Context;
 use bytes::{BufMut, Bytes, BytesMut};
 use rand::random;
+use secrecy::{ExposeSecret, SecretSlice};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
@@ -49,11 +50,20 @@ pub enum ResponderAuth {
     /// The AUTH of the response that finishes IKE_AUTH. After EAP without an MSK it is a MIC keyed by SK_pr
     /// (RFC 7296 §2.16), which binds the exchange to the responder the initial AUTH authenticated.
     Final,
+    /// The only responder AUTH of a pre-shared key login: a MIC keyed by that key. Nothing else is accepted, as
+    /// a certificate the caller has not asked to validate would prove less than knowing the key does.
+    PreSharedKey,
 }
 
 // RFC 7296 §3.8 only says SHA-1 SHOULD be supported.
 const DEFAULT_SIGNATURE_DIGEST: DigestType = DigestType::Sha1;
 const DEFAULT_GROUP: GroupType = GroupType::Oakley2;
+
+/// Constant-time comparison of a MAC with one the peer sent, whose length is not to be trusted:
+/// `openssl::memcmp::eq` panics when the lengths differ.
+fn mac_eq(expected: &[u8], received: &[u8]) -> bool {
+    expected.len() == received.len() && openssl::memcmp::eq(expected, received)
+}
 
 /// RFC 7296 §2.14. `SK_d` seeds child-SA key material, `SK_a*`/`SK_e*` protect the SK payload in each direction,
 /// and `SK_p*` key the AUTH payloads.
@@ -96,6 +106,10 @@ impl Ikev2Session {
 
     pub fn hybrid_auth(&self) -> bool {
         self.inner().hybrid_auth
+    }
+
+    pub fn has_pre_shared_key(&self) -> bool {
+        self.inner().pre_shared_key.is_some()
     }
 
     pub fn dh_group(&self) -> GroupType {
@@ -194,6 +208,11 @@ impl Ikev2Session {
 
     pub fn auth_i_signature(&self, id_i: &[u8]) -> anyhow::Result<AuthenticationPayload> {
         self.inner().auth_i_signature(id_i)
+    }
+
+    /// The AUTH payload of a pre-shared key login.
+    pub fn auth_i_pre_shared_key(&self, id_i: &[u8]) -> anyhow::Result<AuthenticationPayload> {
+        self.inner().auth_i_pre_shared_key(id_i)
     }
 
     pub fn set_signature_digest(&self, digest: DigestType) {
@@ -409,6 +428,7 @@ struct Ikev2SessionStore {
 struct Ikev2SessionImpl {
     session_type: SessionType,
     hybrid_auth: bool,
+    pre_shared_key: Option<SecretSlice<u8>>,
     crypto: Arc<Crypto>,
     integrity: IntegrityAlgorithm,
     client_cert: Option<Arc<dyn ClientCertificate + Send + Sync>>,
@@ -431,7 +451,13 @@ struct Ikev2SessionImpl {
 
 impl Ikev2SessionImpl {
     fn new(identity: Identity, session_type: SessionType, group: GroupType) -> anyhow::Result<Self> {
-        let (hybrid_auth, client_cert) = crate::certs::load_identity(identity)?;
+        let (pre_shared_key, (hybrid_auth, client_cert)) = match identity {
+            Identity::PreSharedKey { key } => {
+                anyhow::ensure!(!key.expose_secret().is_empty(), "Empty pre-shared key");
+                (Some(key), (false, None))
+            }
+            identity => (None, crate::certs::load_identity(identity)?),
+        };
 
         let crypto = Crypto::with_parameters(DigestType::Sha256, CipherType::Aes256Cbc, group)?;
         let public_key = crypto.public_key()?;
@@ -449,6 +475,7 @@ impl Ikev2SessionImpl {
         Ok(Self {
             session_type,
             hybrid_auth,
+            pre_shared_key,
             crypto: Arc::new(crypto),
             integrity: IntegrityAlgorithm::None,
             client_cert,
@@ -849,6 +876,19 @@ impl Ikev2SessionImpl {
         })
     }
 
+    /// RFC 7296 §2.15 defines the padding step for pre-shared keys, so `auth_key_pad` does not apply.
+    fn pre_shared_key_mic(&self, signed_octets: &[u8]) -> anyhow::Result<Bytes> {
+        let key = self.pre_shared_key.as_ref().context("No pre-shared key")?;
+        self.auth_shared_key(signed_octets, key.expose_secret(), true)
+    }
+
+    fn auth_i_pre_shared_key(&self, id_i: &[u8]) -> anyhow::Result<AuthenticationPayload> {
+        Ok(AuthenticationPayload {
+            auth_method: AuthMethod::SharedKeyMic,
+            data: self.pre_shared_key_mic(&self.signed_octets_i(id_i)?)?,
+        })
+    }
+
     /// RFC 7296 §3.8 method 1: RSASSA-PKCS1-v1_5 over the initiator's signed octets
     fn auth_i_signature(&self, id_i: &[u8]) -> anyhow::Result<AuthenticationPayload> {
         let certificate = self
@@ -879,6 +919,19 @@ impl Ikev2SessionImpl {
     ) -> anyhow::Result<()> {
         let octets = self.signed_octets_r(id_r)?;
 
+        if round == ResponderAuth::PreSharedKey {
+            anyhow::ensure!(
+                auth.auth_method == AuthMethod::SharedKeyMic,
+                "Responder authenticated with {:?} instead of the pre-shared key",
+                auth.auth_method
+            );
+            anyhow::ensure!(
+                mac_eq(&self.pre_shared_key_mic(&octets)?, &auth.data),
+                "Responder's pre-shared key AUTH does not match"
+            );
+            return Ok(());
+        }
+
         match auth.auth_method {
             AuthMethod::SharedKeyMic if round == ResponderAuth::Initial => {
                 anyhow::bail!("Responder authenticated with a shared-key MIC instead of a certificate signature");
@@ -886,12 +939,12 @@ impl Ikev2SessionImpl {
             AuthMethod::SharedKeyMic => {
                 let expected = self.auth_shared_key(&octets, &self.session_keys.sk_pr, self.auth_key_pad)?;
 
-                if openssl::memcmp::eq(&expected, &auth.data) {
+                if mac_eq(&expected, &auth.data) {
                     return Ok(());
                 }
 
                 let other = self.auth_shared_key(&octets, &self.session_keys.sk_pr, !self.auth_key_pad)?;
-                if openssl::memcmp::eq(&other, &auth.data) {
+                if mac_eq(&other, &auth.data) {
                     warn!(
                         "Responder's AUTH verifies with key_pad={}, not the configured {}",
                         !self.auth_key_pad, self.auth_key_pad
@@ -1354,6 +1407,17 @@ mod tests {
             .verify_auth_r(&id_r.to_bytes(), &auth, &[], ResponderAuth::Final)
             .unwrap();
 
+        // a MIC of the wrong length is an error like any other
+        let short = AuthenticationPayload {
+            data: auth.data.slice(1..),
+            ..auth.clone()
+        };
+        assert!(
+            session
+                .verify_auth_r(&id_r.to_bytes(), &short, &[], ResponderAuth::Final)
+                .is_err()
+        );
+
         // keyed by SK_pi instead of SK_pr, i.e. our own direction
         let wrong_key = AuthenticationPayload {
             data: shared_key_mic(&session, &keys.sk_pi, &octets, true),
@@ -1389,6 +1453,123 @@ mod tests {
                 .verify_auth_r(&other_id.to_bytes(), &auth, &[], ResponderAuth::Final)
                 .is_err()
         );
+    }
+
+    fn pre_shared_key_session(key: &[u8]) -> Ikev2Session {
+        let identity = Identity::PreSharedKey {
+            key: key.to_vec().into(),
+        };
+        let session = Ikev2Session::with_dh_group(identity, SessionType::Initiator, GroupType::Oakley2).unwrap();
+        let peer = Crypto::with_parameters(DigestType::Sha256, CipherType::Aes256Cbc, session.dh_group()).unwrap();
+        session
+            .init_from_sa(proposal(
+                &session,
+                EncryptionAlgorithm::AesCbc,
+                32,
+                PseudoRandomFunction::HmacSha256,
+                IntegrityAlgorithm::HmacSha256_128,
+            ))
+            .unwrap();
+        session
+            .init_from_ke(peer.public_key().unwrap(), Bytes::from_static(&[0x42; NONCE_SIZE]))
+            .unwrap();
+        session.set_sa_init_octets(false, Bytes::from_static(b"IKE_SA_INIT request octets"));
+        session.set_sa_init_octets(true, Bytes::from_static(b"IKE_SA_INIT response octets"));
+        session
+    }
+
+    #[test]
+    fn test_pre_shared_key_auth() {
+        let session = pre_shared_key_session(b"a shared key");
+        // the setting for EAP-keyed AUTH must not reach this one
+        session.set_auth_key_pad(false);
+        let keys = session.session_keys();
+
+        let id = id_payload(crate::ikev2::model::IdentificationType::Fqdn, b"example.com").to_bytes();
+        let octets_i = session.signed_octets_i(&id).unwrap();
+        let octets_r = session.signed_octets_r(&id).unwrap();
+
+        let ours = session.auth_i_pre_shared_key(&id).unwrap();
+        assert_eq!(ours.auth_method, AuthMethod::SharedKeyMic);
+        assert_eq!(ours.data, shared_key_mic(&session, b"a shared key", &octets_i, true));
+
+        let mic = |secret: &[u8], octets: &[u8]| AuthenticationPayload {
+            auth_method: AuthMethod::SharedKeyMic,
+            data: shared_key_mic(&session, secret, octets, true),
+        };
+        let verify = |auth: &AuthenticationPayload, round| session.verify_auth_r(&id, auth, &[], round);
+
+        let auth = mic(b"a shared key", &octets_r);
+        verify(&auth, ResponderAuth::PreSharedKey).unwrap();
+
+        // a key that whoever ran IKE_SA_INIT knows, another key, our own AUTH reflected, a cut-off MIC
+        for forged in [
+            mic(&keys.sk_pr, &octets_r),
+            mic(b"another key", &octets_r),
+            ours,
+            AuthenticationPayload {
+                data: auth.data.slice(..auth.data.len() - 1),
+                ..auth.clone()
+            },
+        ] {
+            assert!(verify(&forged, ResponderAuth::PreSharedKey).is_err());
+        }
+
+        // the pre-shared key opens no other round
+        assert!(verify(&auth, ResponderAuth::Initial).is_err());
+        assert!(verify(&auth, ResponderAuth::Final).is_err());
+    }
+
+    /// A valid signature by a certificate nobody validated must not stand in for the key.
+    #[test]
+    fn test_pre_shared_key_auth_accepts_no_signature() {
+        let session = pre_shared_key_session(b"a shared key");
+        let (key, certificate) = self_signed_certificate();
+        let id = id_payload(crate::ikev2::model::IdentificationType::Fqdn, b"example.com").to_bytes();
+
+        let mut signer = Signer::new(MessageDigest::sha256(), &key).unwrap();
+        signer.update(&session.signed_octets_r(&id).unwrap()).unwrap();
+        let auth = AuthenticationPayload {
+            auth_method: AuthMethod::RsaDigitalSignature,
+            data: signer.sign_to_vec().unwrap().into(),
+        };
+
+        let certificates = [certificate];
+        session
+            .verify_auth_r(&id, &auth, &certificates, ResponderAuth::Initial)
+            .unwrap();
+        assert!(
+            session
+                .verify_auth_r(&id, &auth, &certificates, ResponderAuth::PreSharedKey)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_unusable_pre_shared_keys_are_refused() {
+        let identity = |key: &[u8]| Identity::PreSharedKey {
+            key: key.to_vec().into(),
+        };
+        assert!(Ikev2Session::new(identity(b""), SessionType::Initiator).is_err());
+        assert!(crate::ikev1::session::Ikev1Session::new(identity(b"key"), SessionType::Initiator).is_err());
+        assert!(!format!("{:?}", identity(b"hunter2")).contains(&format!("{:?}", b"hunter2")));
+    }
+
+    /// Without a pre-shared key there is nothing to verify against, whatever the round asks for.
+    #[test]
+    fn test_pre_shared_key_round_needs_the_key() {
+        let session = authenticated();
+        let id = id_payload(crate::ikev2::model::IdentificationType::Fqdn, b"example.com").to_bytes();
+        let auth = AuthenticationPayload {
+            auth_method: AuthMethod::SharedKeyMic,
+            data: shared_key_mic(&session, b"a guess", &session.signed_octets_r(&id).unwrap(), true),
+        };
+        assert!(
+            session
+                .verify_auth_r(&id, &auth, &[], ResponderAuth::PreSharedKey)
+                .is_err()
+        );
+        assert!(session.auth_i_pre_shared_key(&id).is_err());
     }
 
     /// AUTH method 1 is RSASSA-PKCS1-v1_5 *with* the DigestInfo prefix, unlike

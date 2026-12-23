@@ -103,6 +103,10 @@ pub struct Ikev2Config {
     pub exchange_timeout: Duration,
     /// How long the answer to an EAP response may take, which can include the user approving a login.
     pub auth_timeout: Duration,
+    /// Whether to have ESP sent in UDP even with no NAT on the path, by telling the gateway that there is one.
+    /// Needed by a data path that shares the IKE socket, such as [`crate::transport::EspHandler`]: without a
+    /// NAT, a gateway that follows RFC 7296 §2.23 sends ESP as an IP protocol of its own.
+    pub force_udp_encapsulation: bool,
     /// Whether to offer IKE fragmentation (RFC 7383). It is used only if the gateway accepts it, and over UDP.
     pub fragmentation: bool,
     pub check_point: Option<CheckPointExtensions>,
@@ -162,6 +166,7 @@ impl Default for Ikev2Config {
             ],
             exchange_timeout: DEFAULT_TIMEOUT,
             auth_timeout: AUTH_TIMEOUT,
+            force_udp_encapsulation: false,
             fragmentation: true,
             check_point: None,
         }

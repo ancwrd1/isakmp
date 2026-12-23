@@ -85,6 +85,8 @@ fn nat_detection_hash(initiator_spi: u64, responder_spi: u64, endpoint: SocketAd
 pub struct SaInitResult {
     pub local_nat: bool,
     pub remote_nat: bool,
+    /// Whether ESP goes in UDP: there is a NAT, or [`Ikev2Config::force_udp_encapsulation`] claims one.
+    pub udp_encapsulation: bool,
     pub notifies: Vec<NotifyPayload>,
 }
 
@@ -128,6 +130,10 @@ impl Ikev2Service {
     }
 
     fn client_auth(&self) -> ClientAuth {
+        if self.session.has_pre_shared_key() {
+            return ClientAuth::PreSharedKey;
+        }
+
         match (self.session.client_certificate(), self.session.hybrid_auth()) {
             (Some(certificate), true) => ClientAuth::Machine(certificate),
             (Some(certificate), false) => ClientAuth::User(certificate),
@@ -149,6 +155,14 @@ impl Ikev2Service {
             proposals: self.config.build_ike_proposals(our_group),
         });
 
+        // RFC 7296 §2.23: a responder that does not find its peer's address in the hash takes it to be behind a
+        // NAT, and no peer has this one
+        let source = if self.config.force_udp_encapsulation {
+            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)
+        } else {
+            local
+        };
+
         let mut payloads = Vec::new();
 
         // RFC 7296 §2.6: the COOKIE notify must be the first payload of the retried request.
@@ -165,7 +179,7 @@ impl Ikev2Service {
             Payload::Nonce(BasicPayload::new(initiator.nonce.clone())),
             Payload::Notify(NotifyPayload::new(
                 NotifyType::NatDetectionSourceIp,
-                nat_detection_hash(initiator_spi, 0, local),
+                nat_detection_hash(initiator_spi, 0, source),
             )),
             Payload::Notify(NotifyPayload::new(
                 NotifyType::NatDetectionDestinationIp,
@@ -294,9 +308,12 @@ impl Ikev2Service {
         );
 
         let notifies = response.notifies().cloned().collect::<Vec<_>>();
+        let local_nat = self.nat_detected(&response, NotifyType::NatDetectionDestinationIp, local);
+        let remote_nat = self.nat_detected(&response, NotifyType::NatDetectionSourceIp, gateway);
         let result = SaInitResult {
-            local_nat: self.nat_detected(&response, NotifyType::NatDetectionDestinationIp, local),
-            remote_nat: self.nat_detected(&response, NotifyType::NatDetectionSourceIp, gateway),
+            local_nat,
+            remote_nat,
+            udp_encapsulation: local_nat || remote_nat || self.config.force_udp_encapsulation,
             notifies,
         };
 
@@ -488,6 +505,7 @@ pub struct Ikev2AuthRequest {
     /// The CCC auth blob, sent only with the Check Point extensions
     pub auth_blob: String,
     pub machine_name: Option<String>,
+    /// How to validate the gateway's certificate. A pre-shared key login has none.
     pub certificate_validation: IkeCertificateValidation,
     /// Gateway host name the certificate must be valid for, under trusted-anchor validation
     pub server_name: Option<String>,
@@ -570,11 +588,14 @@ struct AuthContext {
     username: String,
     pending: Option<EapMessage>,
     authenticated: bool,
+    final_auth: ResponderAuth,
 }
 
 enum ClientAuth {
     /// No certificate
     Password,
+    /// A key shared with the gateway
+    PreSharedKey,
     /// A machine certificate
     Machine(Arc<dyn ClientCertificate + Send + Sync>),
     /// The user's own certificate
@@ -625,7 +646,7 @@ impl Ikev2Service {
 
                 IdentificationPayload::key_id(format!("{machine_name}$"))
             }
-            ClientAuth::Password => user_id.clone(),
+            ClientAuth::Password | ClientAuth::PreSharedKey => user_id.clone(),
         };
 
         let esp_spi: u32 = random();
@@ -647,15 +668,22 @@ impl Ikev2Service {
             return Err(Self::eap_failure(&response));
         }
 
-        let (id_r, certificates) = self.authenticate_responder(&response)?;
+        let (first_auth, final_auth) = match client_auth {
+            ClientAuth::PreSharedKey => (ResponderAuth::PreSharedKey, ResponderAuth::PreSharedKey),
+            _ => (ResponderAuth::Initial, ResponderAuth::Final),
+        };
 
-        validate_peer_certificates(
-            &certificates,
-            &request.certificate_validation,
-            request.server_name.as_deref(),
-            request.server_ip,
-        )
-        .await?;
+        let (id_r, certificates) = self.authenticate_responder(&response, first_auth)?;
+
+        if first_auth != ResponderAuth::PreSharedKey {
+            validate_peer_certificates(
+                &certificates,
+                &request.certificate_validation,
+                request.server_name.as_deref(),
+                request.server_ip,
+            )
+            .await?;
+        }
 
         self.auth = Some(AuthContext {
             id_i,
@@ -664,7 +692,8 @@ impl Ikev2Service {
             esp_spi,
             username: request.username,
             pending: None,
-            authenticated: matches!(client_auth, ClientAuth::User(_)),
+            authenticated: matches!(client_auth, ClientAuth::User(_) | ClientAuth::PreSharedKey),
+            final_auth,
         });
 
         if matches!(client_auth, ClientAuth::Machine(_)) {
@@ -720,6 +749,8 @@ impl Ikev2Service {
         validation: &IkeCertificateValidation,
     ) -> anyhow::Result<Option<Payload>> {
         let data = match (validation, client_auth) {
+            // the gateway authenticates with the key as well
+            (_, ClientAuth::PreSharedKey) => return Ok(None),
             (_, ClientAuth::Machine(_)) if self.config.check_point.is_some() => Bytes::default(),
             _ if self.config.check_point.is_some() => return Ok(None),
             (IkeCertificateValidation::TrustedIssuers(roots), _) => certificate_authority_hashes(roots)?,
@@ -748,6 +779,14 @@ impl Ikev2Service {
 
         match client_auth {
             ClientAuth::Password => payloads.extend(responder_payloads),
+            ClientAuth::PreSharedKey => {
+                debug!("Authenticating with a pre-shared key");
+
+                payloads.extend(responder_payloads);
+                payloads.push(Payload::Authentication(
+                    self.session.auth_i_pre_shared_key(&id_i.to_bytes())?,
+                ));
+            }
             ClientAuth::Machine(certificate) => {
                 debug!("Authenticating the machine as '{}'", certificate.subject_name());
 
@@ -833,7 +872,11 @@ impl Ikev2Service {
         })
     }
 
-    fn authenticate_responder(&self, response: &Ikev2Message) -> anyhow::Result<(IdentificationPayload, Vec<Bytes>)> {
+    fn authenticate_responder(
+        &self,
+        response: &Ikev2Message,
+        round: ResponderAuth,
+    ) -> anyhow::Result<(IdentificationPayload, Vec<Bytes>)> {
         let (id_r, certificates) = Self::responder_identity(response)?;
 
         let auth = response
@@ -846,7 +889,7 @@ impl Ikev2Service {
             .context("No AUTH payload in the IKE_AUTH response")?;
 
         self.session
-            .verify_auth_r(&id_r.to_bytes(), auth, &certificates, ResponderAuth::Initial)?;
+            .verify_auth_r(&id_r.to_bytes(), auth, &certificates, round)?;
         debug!("Responder authenticated with {:?}", auth.auth_method);
 
         Ok((id_r, certificates))
@@ -894,10 +937,16 @@ impl Ikev2Service {
                 "Responder did not request EAP, and the user has not authenticated"
             );
 
-            debug!("Certificate authentication accepted, no EAP requested");
+            debug!("Authentication accepted, no EAP requested");
 
             return self.finish(response, auth_log).map(Box::new).map(Ikev2Step::Done);
         };
+
+        // whoever else has the key could be asking for the password
+        anyhow::ensure!(
+            !self.session.has_pre_shared_key(),
+            "Responder requested EAP in a pre-shared key login"
+        );
 
         match eap.code {
             EapCode::Failure => return Err(Self::eap_failure(&response)),
@@ -940,7 +989,7 @@ impl Ikev2Service {
             &context.id_r.to_bytes(),
             auth,
             &context.certificates,
-            ResponderAuth::Final,
+            context.final_auth,
         )?;
 
         let proposal = self.parse_esp_proposal(&response, context.esp_spi)?;
@@ -5337,5 +5386,123 @@ mod tests {
         let answer = script.requests().last().unwrap().clone();
         assert!(answer.find_notify(NotifyType::TsUnacceptable).is_some());
         assert_eq!(service.session.esp_in(), before);
+    }
+
+    const PRE_SHARED_KEY: &[u8] = b"a shared key";
+
+    fn pre_shared_key_identity() -> Identity {
+        Identity::PreSharedKey {
+            key: PRE_SHARED_KEY.to_vec().into(),
+        }
+    }
+
+    /// The responder's AUTH as a MIC keyed by `secret`.
+    fn responder_mic(session: &Ikev2Session, secret: &[u8]) -> Payload {
+        let crypto = session.crypto();
+        let key = crypto.prf(secret, [b"Key Pad for IKEv2".as_slice()]).unwrap();
+        Payload::Authentication(AuthenticationPayload {
+            auth_method: AuthMethod::SharedKeyMic,
+            data: crypto.prf(&key, [responder_octets(session).as_slice()]).unwrap(),
+        })
+    }
+
+    /// A pre-shared key login answered with `auth` and, on top of the usual payloads, `extra`.
+    async fn pre_shared_key_login(
+        auth: impl FnOnce(&Ikev2Session) -> Payload,
+        extra: Vec<Payload>,
+    ) -> (Ikev2Service, Script, anyhow::Result<Ikev2Step>) {
+        let (mut service, script) = standard_service(pre_shared_key_identity()).await;
+        service.config.ts_i = vec![TrafficSelector::any_ipv4()];
+        service.config.ts_r = vec![TrafficSelector::any_ipv4()];
+
+        let mut payloads = final_payloads(&service);
+        payloads[0] = auth(&service.session);
+        payloads.push(Payload::IdentificationResponder(responder_id()));
+        payloads.extend(extra);
+        script.push(ike_auth_response(&service, 1, payloads));
+
+        let request = Ikev2AuthRequest {
+            // there is no certificate to hold against these
+            certificate_validation: IkeCertificateValidation::TrustedIssuers(Vec::new()),
+            ..auth_request()
+        };
+        let result = service.do_auth(request).await;
+        (service, script, result)
+    }
+
+    #[tokio::test]
+    async fn test_pre_shared_key_login() {
+        let (service, script, result) =
+            pre_shared_key_login(|session| responder_mic(session, PRE_SHARED_KEY), vec![]).await;
+
+        assert!(matches!(result.unwrap(), Ikev2Step::Done(_)));
+        assert_eq!(service.session.esp_out().spi, ESP_SPI_R);
+
+        let requests = script.requests();
+        assert_eq!(requests.len(), 2, "one round of IKE_AUTH");
+
+        // no CERTREQ: there is no certificate to ask for
+        let types = requests[1].payloads.iter().map(Payload::as_payload_type);
+        assert_eq!(
+            types.take(4).collect::<Vec<_>>(),
+            [
+                PayloadType::IdentificationInitiator,
+                PayloadType::IdentificationResponder,
+                PayloadType::Authentication,
+                PayloadType::Configuration,
+            ]
+        );
+    }
+
+    /// GHSA-ph24-8wq6-g3pf for the pre-shared key login: neither the key everybody on the path can derive nor a
+    /// certificate is a substitute for the one we share.
+    #[tokio::test]
+    async fn test_pre_shared_key_login_rejects_other_proof() {
+        let (service, _, result) =
+            pre_shared_key_login(|session| responder_mic(session, &session.session_keys().sk_pr), vec![]).await;
+        assert!(result.unwrap_err().to_string().contains("does not match"));
+        assert_eq!(service.session.esp_out().spi, 0);
+
+        let (service, _, result) = pre_shared_key_login(
+            |session| Payload::Authentication(responder_signature(session)),
+            vec![gateway_certificate()],
+        )
+        .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("instead of the pre-shared key")
+        );
+        assert_eq!(service.session.esp_out().spi, 0);
+    }
+
+    #[tokio::test]
+    async fn test_pre_shared_key_login_refuses_eap() {
+        let (_, _, result) = pre_shared_key_login(
+            |session| responder_mic(session, PRE_SHARED_KEY),
+            vec![eap(EapCode::Request, Some(EapType::GenericTokenCard), b"Password:")],
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("requested EAP"));
+    }
+
+    #[tokio::test]
+    async fn test_forced_udp_encapsulation_claims_a_nat() {
+        let source_hash = |request: &Ikev2Message| request.find_notify(NotifyType::NatDetectionSourceIp).cloned();
+
+        for force_udp_encapsulation in [false, true] {
+            let (mut service, script) = new_service(|spi| vec![sa_init_response(spi, DhGroup::Modp1024, false)]);
+            service.config.force_udp_encapsulation = force_udp_encapsulation;
+            let result = service.do_sa_init(LOCAL, GATEWAY).await.unwrap();
+
+            // what we detect ourselves stays true to the path
+            assert!(!result.local_nat && !result.remote_nat);
+            assert_eq!(result.udp_encapsulation, force_udp_encapsulation);
+
+            let request = &script.requests()[0];
+            let truthful = nat_detection_hash(request.initiator_spi, 0, LOCAL);
+            assert_eq!(source_hash(request).unwrap().data != truthful, force_udp_encapsulation);
+        }
     }
 }

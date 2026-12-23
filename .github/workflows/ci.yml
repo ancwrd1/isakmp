@@ -29,3 +29,22 @@ jobs:
         channel: [stable]
         target:
           - x86_64-unknown-linux-gnu
+
+  strongswan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v2
+        with:
+          persist-credentials: false
+      - name: Configure Rust compiler
+        run: |
+          rustup update stable
+          rustup default stable
+      - name: Load the IPsec modules
+        run: sudo modprobe -a esp4 xfrm_user
+      - name: Interop tests
+        run: tests/strongswan/run.sh
+        env:
+          ENGINE: docker

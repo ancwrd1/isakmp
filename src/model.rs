@@ -11,7 +11,7 @@ use std::{io::Read, path::PathBuf};
 
 use byteorder::{BigEndian, ReadBytesExt};
 use bytes::{BufMut, Bytes, BytesMut};
-use secrecy::SecretString;
+use secrecy::{SecretSlice, SecretString};
 
 use crate::crypto::{CipherType, DigestType};
 
@@ -186,6 +186,12 @@ impl DataAttribute {
 pub enum Identity {
     #[default]
     None,
+    /// A key shared with the gateway, which authenticates both sides and takes the place of the gateway's
+    /// certificate. IKEv2 only. Anyone who knows the key can pose as the gateway, so one shared by many users
+    /// does not authenticate it to any of them.
+    PreSharedKey {
+        key: SecretSlice<u8>,
+    },
     Pkcs12 {
         data: Vec<u8>,
         password: SecretString,
