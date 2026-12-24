@@ -15,7 +15,15 @@ A library to bring up an IPsec tunnel to a VPN gateway from user space: it negot
 - ESP in user space with AES-GCM or AES-CBC, over UDP or Check Point's TCPT
 - Linux, Windows and macOS
 
-It has no responder. IPv6, MOBIKE, EAP-TLS and post-quantum key exchange are not supported.
+## Roadmap
+
+The following features are not implemented yet:
+
+- [ ] IPv6 support
+- [ ] EAP-TLS
+- [ ] Post-quantum key exchange
+- [ ] Responder API (server side)
+- [ ] MOBIKE
 
 ## Usage
 
