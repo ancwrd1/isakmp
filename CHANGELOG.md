@@ -29,7 +29,8 @@ The first version for gateways other than Check Point's.
 
 ### Fixed
 
-- Installing the same keys in an `EspCodec` twice no longer restarts the sequence numbers.
+- Installing the same keys in an `EspCodec` twice no longer restarts the sequence numbers, also when one codec serves both directions or the SA has outlived its `ttl`.
+- Unprotected IKEv2 messages are ignored once the IKE SA has keys. A forged one could close the tunnel or replace the keys of the child SA.
 - Two panics on malformed messages, found by fuzzing: an EAP request that ends before its method type, and an IKEv1 delete payload with empty SPIs.
 - The SPIs of a received IKEv1 delete payload are no longer off by the two octets of their count.
 - A request of the gateway that crosses one of ours is no longer taken for the response.

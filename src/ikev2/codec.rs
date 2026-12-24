@@ -180,6 +180,9 @@ pub struct Ikev2Codec {
     /// One message under reassembly per direction, indexed by the Response flag: a request from the
     /// gateway can arrive between the fragments of its response to ours.
     reassembly: [Option<Reassembly>; 2],
+    /// Whether the last message sent was an IKE_SA_INIT, whose response is unprotected even if the session
+    /// still has keys.
+    awaiting_sa_init: bool,
 }
 
 impl Default for Ikev2Codec {
@@ -195,6 +198,7 @@ impl Ikev2Codec {
             source: CryptSource::Fixed(None),
             fragmentation: false,
             reassembly: Default::default(),
+            awaiting_sa_init: false,
         }
     }
 
@@ -204,6 +208,7 @@ impl Ikev2Codec {
             source: CryptSource::Fixed(Some(Arc::new(crypt))),
             fragmentation: false,
             reassembly: Default::default(),
+            awaiting_sa_init: false,
         }
     }
 
@@ -213,6 +218,7 @@ impl Ikev2Codec {
             source: CryptSource::Session(session),
             fragmentation: false,
             reassembly: Default::default(),
+            awaiting_sa_init: false,
         }
     }
 
@@ -531,6 +537,7 @@ impl IsakmpMessageCodec<Ikev2Message> for Ikev2Codec {
             }
         };
 
+        self.awaiting_sa_init = message.exchange_type == ExchangeType::IkeSaInit;
         self.record_sa_init(message, &encoded);
 
         Ok(encoded)
@@ -602,6 +609,16 @@ impl Ikev2Codec {
                 None => return Ok(None),
             }
         } else {
+            // Anyone can send these, and a forged Delete would close the tunnel: once there are keys, only
+            // IKE_SA_INIT is unprotected (RFC 7296 §1.2), and what else arrives in the clear must not change the
+            // state of an SA (§1.5). A late IKE_SA_INIT must not replace the octets that AUTH signs either.
+            if self.source.crypt(initiator_spi, responder_spi).is_some()
+                && !(self.awaiting_sa_init && exchange_type == ExchangeType::IkeSaInit)
+            {
+                debug!("Discarding an unprotected {exchange_type:?} message, the IKE SA has keys");
+                return Ok(None);
+            }
+
             let mut cursor = Cursor::new(&data[ISAKMP_HEADER_LEN..]);
             Payload::parse_all(next_payload, &mut cursor)?
         };
@@ -832,6 +849,34 @@ mod tests {
         let encoded = codec.encode(&sa_init(sa_init_payloads())).unwrap();
 
         assert_eq!(encoded[16], u8::from(PayloadType::SecurityAssociation));
+    }
+
+    #[test]
+    fn test_unprotected_messages_are_discarded_once_keyed() {
+        let forge = |exchange_type| {
+            let message = Ikev2Message {
+                exchange_type,
+                ..ike_auth(ike_auth_payloads())
+            };
+            Ikev2Codec::new().encode(&message).unwrap()
+        };
+
+        let mut codec = Ikev2Codec::with_crypt(cbc_crypt(false));
+        for exchange_type in [
+            ExchangeType::IkeSaInit,
+            ExchangeType::IkeAuth,
+            ExchangeType::CreateChildSa,
+            ExchangeType::Informational,
+        ] {
+            assert!(codec.decode(&forge(exchange_type)).unwrap().is_none());
+        }
+
+        // an IKE_SA_INIT of ours is answered in the clear, until the first protected message
+        codec.encode(&sa_init(sa_init_payloads())).unwrap();
+        assert!(codec.decode(&forge(ExchangeType::Informational)).unwrap().is_none());
+        assert!(codec.decode(&forge(ExchangeType::IkeSaInit)).unwrap().is_some());
+        codec.encode(&ike_auth(ike_auth_payloads())).unwrap();
+        assert!(codec.decode(&forge(ExchangeType::IkeSaInit)).unwrap().is_none());
     }
 
     #[test]

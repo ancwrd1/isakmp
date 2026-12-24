@@ -128,9 +128,9 @@ pub(crate) fn strip_trailer(mut data: Vec<u8>) -> Result<Vec<u8>> {
 /// What [`EspCodec`] puts around an ESP packet.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum EspEncapType {
-    /// Nothing: the caller sends ESP packets as they are, as over TCPT or a UDP socket of its own.
+    /// Nothing: the caller sends ESP packets as they are, typically via UDP socket and TUN device.
     None,
-    /// A UDP header on port 4500 and an IPv4 header, for a raw socket (RFC 3948).
+    /// A UDP header on port 4500 and an IPv4 header, for a raw socket (RFC 3948) or TCPT transport.
     Udp,
 }
 
@@ -191,6 +191,9 @@ struct EspSa {
     installed: Instant,
     params: Arc<EspCryptMaterial>,
     replay: Mutex<ReplayWindow>,
+    /// The next number to send. It belongs to the keys, so it lives and dies with them. Wider than the number it
+    /// counts, so that it cannot wrap around to one already used.
+    next_seq: AtomicU64,
 }
 
 /// Encrypts and decrypts IP packets with the keys of a child SA.
@@ -205,8 +208,6 @@ pub struct EspCodec {
     params: HashMap<u32, EspSa>,
     src: Ipv4Addr,
     dst: Ipv4Addr,
-    // wider than the number it counts, so that it cannot wrap around to one already used
-    seq_counter: AtomicU64,
     encap_type: EspEncapType,
     out_spi: Option<u32>,
     replay_protection: bool,
@@ -220,7 +221,6 @@ impl EspCodec {
             params: HashMap::new(),
             src,
             dst,
-            seq_counter: AtomicU64::new(1),
             encap_type,
             out_spi: None,
             replay_protection: true,
@@ -233,14 +233,22 @@ impl EspCodec {
         self.replay_protection = enabled;
     }
 
-    /// Installs an SA next to the ones there are, and drops those installed more than `ttl` ago. After a rekey the
-    /// peer may still send on the old one for a while.
+    /// Installs an SA next to the ones there are, and drops those installed more than `ttl` ago, except for the one
+    /// installed last. After a rekey the peer may still send on the old one for a while.
+    ///
+    /// Do not install an SA again once it was dropped: its sequence numbers would start over under the same keys.
     pub fn add_params(&mut self, spi: u32, params: Arc<EspCryptMaterial>, ttl: Duration) {
-        self.params.retain(|_, sa| sa.installed + ttl > Instant::now());
+        // An expired SA that is installed again has to keep its numbering, and so does the outbound one when both
+        // directions are installed again one after the other.
+        let out_spi = self.out_spi;
+        self.params.retain(|&installed, sa| {
+            installed == spi || Some(installed) == out_spi || sa.installed + ttl > Instant::now()
+        });
         self.install(spi, params);
     }
 
-    /// Installs an SA in place of all others.
+    /// Installs an SA in place of all others, which must not be installed again: their sequence numbers would start
+    /// over under the same keys.
     pub fn set_params(&mut self, spi: u32, params: Arc<EspCryptMaterial>) {
         self.params.retain(|installed, _| *installed == spi);
         self.install(spi, params);
@@ -249,31 +257,26 @@ impl EspCodec {
     /// The numbering starts over with the keys and never without: a number used twice under one key gives away
     /// what an AEAD cipher protects, and an old packet would pass for a new one.
     fn install(&mut self, spi: u32, params: Arc<EspCryptMaterial>) {
-        let known = self.params.get_mut(&spi).filter(|sa| sa.params == params);
-        let is_outbound = self.out_spi == Some(spi) && known.is_some();
-
-        match known {
+        match self.params.get_mut(&spi).filter(|sa| sa.params == params) {
             Some(sa) => sa.installed = Instant::now(),
             None => {
                 let sa = EspSa {
                     installed: Instant::now(),
                     params,
                     replay: Mutex::default(),
+                    next_seq: AtomicU64::new(1),
                 };
                 self.params.insert(spi, sa);
             }
         }
 
-        if !is_outbound {
-            self.out_spi = Some(spi);
-            self.seq_counter.store(1, Ordering::SeqCst);
-        }
+        self.out_spi = Some(spi);
     }
 
-    fn current_outbound(&self) -> Result<(u32, &Arc<EspCryptMaterial>)> {
+    fn current_outbound(&self) -> Result<(u32, &EspSa)> {
         let spi = self.out_spi.context("No ESP parameters")?;
         let sa = self.params.get(&spi).context("No ESP parameters")?;
-        Ok((spi, &sa.params))
+        Ok((spi, sa))
     }
 
     /// Decrypts a received packet and returns the IP packet inside. Fails for one that is not authentic, that is not
@@ -366,8 +369,9 @@ impl EspCodec {
     /// Encrypt one payload and bind it to the next sequence number, which the
     /// ICV covers and, for AEAD, the nonce is derived from. Returns that
     /// sequence number together with the ESP payload.
-    fn seal(&self, params: &EspCryptMaterial, spi: u32, data: &[u8]) -> Result<(u32, Vec<u8>)> {
-        let seq = self.seq_counter.fetch_add(1, Ordering::SeqCst);
+    fn seal(&self, sa: &EspSa, spi: u32, data: &[u8]) -> Result<(u32, Vec<u8>)> {
+        let params = &sa.params;
+        let seq = sa.next_seq.fetch_add(1, Ordering::SeqCst);
         // RFC 4303 §3.3.3
         let seq = u32::try_from(seq).context("The ESP sequence numbers are used up, the child SA needs a rekey")?;
         let aad = aad(spi, seq);
@@ -385,9 +389,9 @@ impl EspCodec {
     }
 
     fn encode_to_ip_udp(&self, data: &[u8]) -> Result<Bytes> {
-        let (spi, params) = self.current_outbound()?;
+        let (spi, sa) = self.current_outbound()?;
 
-        let (next_seq, data) = self.seal(params, spi, data)?;
+        let (next_seq, data) = self.seal(sa, spi, data)?;
 
         let mut buffer = vec![
             0u8;
@@ -425,9 +429,9 @@ impl EspCodec {
     }
 
     fn encode_to_esp(&self, data: &[u8]) -> Result<Bytes> {
-        let (spi, params) = self.current_outbound()?;
+        let (spi, sa) = self.current_outbound()?;
 
-        let (next_seq, data) = self.seal(params, spi, data)?;
+        let (next_seq, data) = self.seal(sa, spi, data)?;
 
         let mut buffer = vec![0u8; data.len() + EspPacket::minimum_packet_size()];
 
@@ -465,8 +469,8 @@ impl EspCodec {
     /// RFC 4106: `IV || ciphertext || ICV`, where the nonce is the implicit
     /// salt followed by the explicit IV. The IV only has to be unique per key
     /// (§3.1), so the sequence number the packet already carries serves as the
-    /// counter — the keys are freshly derived for every SA, and the counter is
-    /// reset alongside them.
+    /// counter — the keys are freshly derived for every SA, and each SA has a
+    /// counter of its own.
     fn encrypt_aead(&self, params: &EspCryptMaterial, seq: u32, data: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
         let (cipher, key, salt) = aead_cipher(params)?;
 
@@ -786,10 +790,41 @@ mod tests {
         codec.set_params(0x01020304, Arc::new(gcm_params(IcvLength::Sixteen)));
         assert_eq!(seq(&codec), 1);
 
-        codec.seq_counter.store(u64::from(u32::MAX), Ordering::SeqCst);
+        codec.params[&0x01020304]
+            .next_seq
+            .store(u64::from(u32::MAX), Ordering::SeqCst);
         assert_eq!(seq(&codec), u32::MAX);
         assert!(codec.encode(b"x").is_err());
         assert!(codec.encode(b"x").is_err());
+    }
+
+    /// One codec for both directions, where installing the inbound SA makes it the outbound one for a moment.
+    #[test]
+    fn test_reinstalled_pair_keeps_its_sequence_numbers() {
+        const IN: u32 = 1;
+        const OUT: u32 = 2;
+
+        let mut codec = EspCodec::new(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, EspEncapType::None);
+        let esp_in = Arc::new(gcm_params(IcvLength::Sixteen));
+        let esp_out = Arc::new(gcm_params(IcvLength::Sixteen));
+
+        // with a ttl of zero everything installed before has expired
+        for (round, ttl) in [SPI_EXPIRATION_TIME, SPI_EXPIRATION_TIME, Duration::ZERO, Duration::ZERO]
+            .into_iter()
+            .enumerate()
+        {
+            codec.add_params(IN, esp_in.clone(), ttl);
+            codec.add_params(OUT, esp_out.clone(), ttl);
+
+            let encoded = codec.encode(b"x").unwrap();
+            let esp = EspPacket::new(&encoded).unwrap();
+            assert_eq!((esp.get_spi(), esp.get_seq()), (OUT, round as u32 + 1));
+        }
+
+        // a rekey still drops what has expired
+        codec.add_params(3, Arc::new(gcm_params(IcvLength::Sixteen)), Duration::ZERO);
+        codec.add_params(4, Arc::new(gcm_params(IcvLength::Sixteen)), Duration::ZERO);
+        assert!(!codec.params.contains_key(&IN) && !codec.params.contains_key(&OUT));
     }
 
     fn gcm_params(icv_len: IcvLength) -> EspCryptMaterial {
