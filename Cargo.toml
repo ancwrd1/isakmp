@@ -2,7 +2,7 @@
 name = "isakmp"
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.88"
 authors = ["Dmitry Pankratov <dmitry@pankratov.net>"]
 description = "IKEv2 initiator and ESP data path for IPsec VPN gateways, with IKEv1 for Check Point"
 license = "MIT OR Apache-2.0"
